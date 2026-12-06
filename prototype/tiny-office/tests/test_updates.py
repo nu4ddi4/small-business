@@ -20,6 +20,17 @@ from test_expedition import PROJECT, launch, wait_for
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
+    # Keep the connection open after the body: on Windows a TLS socket closed right after the
+    # last byte can reset before the client has read it.
+    protocol_version = "HTTP/1.1"
+
+    def handle(self):
+        # The game hangs up a kept-alive connection when it is done; that is not an error.
+        try:
+            super().handle()
+        except (ConnectionResetError, ssl.SSLError):
+            pass
+
     def log_message(self, _format, *_args):
         pass
 
@@ -33,18 +44,18 @@ def client_project(root, version, protocol=None):
     shutil.copytree(PROJECT / "assets", root / "assets")
     shutil.copytree(PROJECT / ".godot" / "imported", root / ".godot" / "imported")
     settings = re.sub(r'^config/version=".*"$', f'config/version="{version}"',
-                      (PROJECT / "project.godot").read_text(), flags=re.MULTILINE)
+                      (PROJECT / "project.godot").read_text(encoding="utf-8"), flags=re.MULTILINE)
     (root / "project.godot").write_text(
         settings + '\n[network]\ntls/certificate_bundle_override="res://test-ca.pem"\n', encoding="utf-8")
     shutil.copy2(root.parent / "test-ca.pem", root)
     if protocol:
         session = root / "session.gd"
         session.write_text(re.sub(r'^const PROTOCOL = ".*"$', f'const PROTOCOL = "{protocol}"',
-                                 session.read_text(), flags=re.MULTILINE))
+                                 session.read_text(encoding="utf-8"), flags=re.MULTILINE), encoding="utf-8")
 
 
 def run(godot, root):
-    server_version = re.search(r'^config/version="([^"]+)"$', (PROJECT / "project.godot").read_text(), re.M)[1]
+    server_version = re.search(r'^config/version="([^"]+)"$', (PROJECT / "project.godot").read_text(encoding="utf-8"), re.M)[1]
     cert = root / "test-ca.pem"
     tls_key = root / "test-key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -55,6 +66,8 @@ def run(godot, root):
     mismatch = root / "client-mismatch"
     client_project(current, server_version)
     client_project(old, "0.3.0")
+    newer = root / "client-newer"
+    client_project(newer, "9.9.9")
     client_project(mismatch, "0.3.4", "tiny-office-6")
     public = root / "public"
     release = public / server_version
@@ -62,10 +75,15 @@ def run(godot, root):
     payload = b"placeholder installer for update verification"
     package = release / f"tiny-office_{server_version}_amd64.deb"
     package.write_bytes(payload)
+    # The same bytes stand in for the Windows build, so the test runs on either system.
+    windows = release / "TinyOffice-Windows.zip"
+    windows.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
     manifest = root / "client-updates.json"
-    manifest.write_text(json.dumps({"version": server_version, "assets": {"linux": {
-        "file": package.name, "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
-    }}}), encoding="utf-8")
+    manifest.write_text(json.dumps({"version": server_version, "assets": {
+        "linux": {"file": package.name, "size": len(payload), "sha256": digest},
+        "windows": {"file": windows.name, "size": len(payload), "sha256": digest},
+    }}), encoding="utf-8")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -81,7 +99,7 @@ def run(godot, root):
         config.touch(mode=0o600)
         config.write_text(f'[server]\nbind_address="127.0.0.1"\nport={port}\nroom_key="{key}"\n'
                           f'[updates]\nbase_url="https://127.0.0.1:{https.server_port}/{server_version}"\n'
-                          f'manifest="{manifest}"\n', encoding="utf-8")
+                          f'manifest="{manifest.as_posix()}"\n', encoding="utf-8")
         server_log = root / "server.log"
         base = [godot, "--headless", "--max-fps", "60", "--path"]
         server = launch(stack, base + [str(PROJECT), "--", "--server", "--config", str(config)], server_log)
@@ -89,19 +107,20 @@ def run(godot, root):
         scenarios = [
             ("current", current), ("legacy-7", old), ("legacy-6", old), ("legacy-5", old), ("legacy-1", old), ("legacy-2", old),
             ("legacy-3", old), ("legacy-4", old), ("bad-key", old), ("skip", old),
-            ("download", old), ("required", mismatch), ("bad-package", old),
+            ("download", old), ("required", mismatch), ("newer", newer), ("bad-package", old),
         ]
         for role, project in scenarios:
             if role == "bad-package":
                 package.write_bytes(b"x" * len(payload))
+                windows.write_bytes(b"x" * len(payload))
             log = root / f"{role}.log"
             proof_key = secrets.token_hex(18) if role == "bad-key" else key
             client = launch(stack, base + [str(project), "--script", "res://tests/update_client.gd",
                                           "--", str(port), proof_key, role], log)
-            if client.wait(timeout=14) != 0 or f"UPDATE_TEST passed {role}" not in log.read_text():
+            if client.wait(timeout=14) != 0 or f"UPDATE_TEST passed {role}" not in log.read_text(encoding='utf-8', errors='replace'):
                 raise RuntimeError(f"Update scenario failed: {role}")
-            print(log.read_text().strip())
-        if any("ERROR:" in file.read_text() for file in root.glob("*.log")):
+            print(log.read_text(encoding='utf-8', errors='replace').strip())
+        if any("ERROR:" in file.read_text(encoding='utf-8', errors='replace') for file in root.glob("*.log")):
             raise RuntimeError("Godot logged an error")
 
 
@@ -115,7 +134,7 @@ def main():
             run(args.godot, root)
         except BaseException:
             for log in sorted(root.glob("*.log")):
-                print(f"--- {log.name} ---\n{log.read_text()}")
+                print(f"--- {log.name} ---\n{log.read_text(encoding='utf-8', errors='replace')}")
             raise
 
 

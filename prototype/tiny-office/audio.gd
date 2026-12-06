@@ -4,6 +4,7 @@ extends Node
 ## Streams are built once at startup; `counts` is kept so the headless checks can prove that the
 ## gameplay events are actually wired to a cue.
 
+const Settings = preload("res://settings.gd")
 const RATE := 22050
 const POOL := 6
 const VOLUME_DB := -7.0
@@ -39,9 +40,10 @@ var players: Array[AudioStreamPlayer] = []
 var next := 0
 
 func _ready() -> void:
+	Settings.ensure_buses()
 	for i in range(POOL):
 		var player := AudioStreamPlayer.new()
-		player.bus = &"Master"
+		player.bus = &"Effects"
 		player.volume_db = VOLUME_DB
 		add_child(player)
 		players.append(player)
@@ -58,6 +60,8 @@ func play(cue: String) -> bool:
 		return false
 	var player := players[next % players.size()]
 	next += 1
+	# Paper, stamps and the hover tick belong to the menus; everything else is the game.
+	player.bus = &"Interface" if NOISES.has(cue) or cue == "hover" else &"Effects"
 	player.stream = streams[cue]
 	player.play()
 	return true

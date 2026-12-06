@@ -8,10 +8,12 @@ const ACTIONS := [
 	[&"forward", "앞으로", KEY_W], [&"back", "뒤로", KEY_S], [&"left", "왼쪽", KEY_A], [&"right", "오른쪽", KEY_D],
 	[&"jump", "점프", KEY_SPACE], [&"interact", "조작", KEY_E], [&"camera", "시점 바꾸기", KEY_V],
 	[&"talk", "누르고 말하기", KEY_T], [&"mute_mic", "마이크 끄기", KEY_M], [&"mute_mate", "동료 음소거", KEY_N],
-	[&"ping", "핑 찍기", -MOUSE_BUTTON_MIDDLE], [&"gesture", "손짓 고르기", KEY_R],
+	[&"ping", "핑 찍기", -MOUSE_BUTTON_MIDDLE], [&"gesture", "손짓 고르기", KEY_R], [&"callout", "빠른 신호", KEY_Q],
 ]
-## Keys that stay fixed: Esc opens the menu, Tab shows the key strip.
-const RESERVED_KEYS := [KEY_ESCAPE, KEY_TAB]
+## Keys offered to a new action whose default the player already uses for something else.
+const SPARE_KEYS := [KEY_G, KEY_F, KEY_C, KEY_X, KEY_Z, KEY_B, KEY_H, KEY_J, KEY_K, KEY_L]
+## Keys that stay fixed: Esc opens the menu, Tab shows the key strip, F12 saves a screenshot.
+const RESERVED_KEYS := [KEY_ESCAPE, KEY_TAB, KEY_F12]
 ## A binding below zero is a mouse button. Left and right stay with the camera and menus.
 const MOUSE_BUTTONS := {MOUSE_BUTTON_MIDDLE: "휠 클릭", MOUSE_BUTTON_XBUTTON1: "마우스 4", MOUSE_BUTTON_XBUTTON2: "마우스 5"}
 
@@ -19,7 +21,20 @@ var sensitivity := 1.0
 var invert_y := false
 var fov := 74.0
 var volume := 0.8
+## Game sounds (pings, falls, the chase) and the paper-and-stamp menu sounds, each 0..1 under `volume`.
+var effects_volume := 1.0
+var interface_volume := 1.0
+## Camera shake, 0 (none) .. 1 (full), and whether the screen flashes and pulses red.
+var shake := 1.0
+var calm_flash := false
 var fullscreen := false
+## Screen brightness, 0.7..1.4, and the share of the window's pixels the 3D view draws, 0.5..1.
+var brightness := 1.0
+var render_scale := 1.0
+## Hold the talk key to speak, or press it once to start and again to stop. The same for the
+## gesture and callout wheels: hold and let go, or press to open and press again to send.
+var hold_talk := true
+var hold_wheels := true
 ## Graphics quality: 0 low, 1 medium, 2 high. Until the player picks one, it follows the GPU.
 var quality := default_quality()
 var best_seconds := 0
@@ -116,6 +131,14 @@ func load_saved() -> void:
 	fullscreen = bool(file.get_value("video", "fullscreen", fullscreen))
 	quality = clampi(int(file.get_value("video", "quality", quality)), 0, 2)
 	volume = clampf(float(file.get_value("audio", "volume", volume)), 0.0, 1.0)
+	effects_volume = clampf(float(file.get_value("audio", "effects", effects_volume)), 0.0, 1.0)
+	interface_volume = clampf(float(file.get_value("audio", "interface", interface_volume)), 0.0, 1.0)
+	shake = clampf(float(file.get_value("video", "shake", shake)), 0.0, 1.0)
+	calm_flash = bool(file.get_value("video", "calm_flash", calm_flash))
+	brightness = clampf(float(file.get_value("video", "brightness", brightness)), 0.7, 1.4)
+	render_scale = clampf(float(file.get_value("video", "render_scale", render_scale)), 0.5, 1.0)
+	hold_talk = bool(file.get_value("controls", "hold_talk", hold_talk))
+	hold_wheels = bool(file.get_value("controls", "hold_wheels", hold_wheels))
 	best_seconds = maxi(0, int(file.get_value("records", "best_seconds", 0)))
 	voice_mode = clampi(int(file.get_value("voice", "mode", voice_mode)), 0, 2)
 	voice_headphones = bool(file.get_value("voice", "headphones", voice_headphones))
@@ -139,6 +162,15 @@ func load_saved() -> void:
 		# A broken or doubled entry falls back to the default rather than leaving an action unreachable.
 		if not bindable(physical) or used.has(physical):
 			physical = action[2]
+		# An action added since the file was saved may find its default taken: use a free key.
+		if used.has(physical):
+			var saved := []
+			for name in file.get_section_keys("keys"):
+				saved.append(int(file.get_value("keys", name)))
+			for spare in SPARE_KEYS:
+				if not used.has(spare) and not spare in saved:
+					physical = spare
+					break
 		keys[action[0]] = physical
 		used[physical] = true
 	if used.size() != ACTIONS.size():
@@ -152,6 +184,14 @@ func save() -> void:
 	file.set_value("video", "fullscreen", fullscreen)
 	file.set_value("video", "quality", quality)
 	file.set_value("audio", "volume", volume)
+	file.set_value("audio", "effects", effects_volume)
+	file.set_value("audio", "interface", interface_volume)
+	file.set_value("video", "shake", shake)
+	file.set_value("video", "calm_flash", calm_flash)
+	file.set_value("video", "brightness", brightness)
+	file.set_value("video", "render_scale", render_scale)
+	file.set_value("controls", "hold_talk", hold_talk)
+	file.set_value("controls", "hold_wheels", hold_wheels)
 	file.set_value("records", "best_seconds", best_seconds)
 	file.set_value("voice", "mode", voice_mode)
 	file.set_value("voice", "headphones", voice_headphones)
@@ -171,10 +211,27 @@ func save() -> void:
 		file.set_value("keys", String(action[0]), int(keys[action[0]]))
 	file.save(PATH)
 
+## The sound channels under Master. Game cues and menu sounds each get their own bus.
+const BUSES := [&"Effects", &"Interface"]
+
+static func ensure_buses() -> void:
+	for bus in BUSES:
+		if AudioServer.get_bus_index(bus) < 0:
+			AudioServer.add_bus()
+			var index := AudioServer.bus_count - 1
+			AudioServer.set_bus_name(index, bus)
+			AudioServer.set_bus_send(index, &"Master")
+
+static func _set_bus(index: int, level: float) -> void:
+	AudioServer.set_bus_volume_db(index, linear_to_db(maxf(level, 0.0001)))
+	AudioServer.set_bus_mute(index, level <= 0.001)
+
 ## Applies everything that does not need a camera: volume, speakers and window mode.
 func apply_system() -> void:
-	AudioServer.set_bus_volume_db(0, linear_to_db(maxf(volume, 0.0001)))
-	AudioServer.set_bus_mute(0, volume <= 0.001)
+	ensure_buses()
+	_set_bus(0, volume)
+	_set_bus(AudioServer.get_bus_index(&"Effects"), effects_volume)
+	_set_bus(AudioServer.get_bus_index(&"Interface"), interface_volume)
 	# A device that is unplugged right now plays through the default; the choice is kept for later.
 	var output := output_device if output_device in AudioServer.get_output_device_list() else "Default"
 	if AudioServer.output_device != output:

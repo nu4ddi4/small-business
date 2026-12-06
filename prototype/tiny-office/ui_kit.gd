@@ -259,6 +259,8 @@ class PenLink extends Button:
 ## A pen-drawn tick box (the "show key" toggle).
 class PenCheck extends CheckButton:
 	var font_size := 22
+	## Off where the text may run into an empty neighbour, as in the controls grid.
+	var fit_text := true
 
 	func _init() -> void:
 		UiKit.flatten(self)
@@ -268,6 +270,12 @@ class PenCheck extends CheckButton:
 		custom_minimum_size = Vector2(96, 32)
 		mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
 		toggled.connect(func(_on: bool) -> void: queue_redraw())
+
+	## Measured in the hand font it is drawn in, so two checks on one line do not overlap.
+	func _notification(what: int) -> void:
+		if what == NOTIFICATION_THEME_CHANGED and fit_text:
+			var font := get_theme_font("font", "Hand")
+			custom_minimum_size.x = maxf(96.0, 38.0 + font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x)
 
 	func _draw() -> void:
 		var font := get_theme_font("font", "Hand")
@@ -669,6 +677,8 @@ class Intercom extends Control:
 	var mate_color := UiKit.ORANGE
 	var talk_key := "T"
 	var mute_key := "M"
+	## Press once to start talking and again to stop, instead of holding the key.
+	var talk_toggle := false
 	var _t := 0.0
 	var _waves := 0.0
 
@@ -717,7 +727,7 @@ class Intercom extends Control:
 				Mode.PUSH:
 					var talk_width := maxf(32.0, UiKit.text_width(display, talk_key, 16) + 14)
 					UiKit.keycap(self, display, Rect2(Vector2(x, 8), Vector2(talk_width, 28)), talk_key, 16, 1.0 if sending else 0.0)
-					draw_string(hand, Vector2(x + talk_width + 8, line), "누르고 말하기", HORIZONTAL_ALIGNMENT_LEFT, -1, 21, UiKit.INK)
+					draw_string(hand, Vector2(x + talk_width + 8, line), "눌러 켜고 끄기" if talk_toggle else "누르고 말하기", HORIZONTAL_ALIGNMENT_LEFT, -1, 21, UiKit.INK)
 				Mode.AUTO:
 					draw_string(hand, Vector2(x, line), "말하면 전송", HORIZONTAL_ALIGNMENT_LEFT, -1, 22, UiKit.INK)
 				Mode.OFF:
@@ -841,17 +851,22 @@ class KeyButton extends Button:
 ## let go to make that gesture; letting go in the middle cancels.
 class GestureWheel extends Control:
 	const CHOICES := [["안녕!", "손 흔들기"], ["저기!", "가리키기"], ["좋아!", "엄지 척"], ["와아!", "만세"]]
-	const DIRECTIONS := [Vector2(0, -1), Vector2(1, 0), Vector2(0, 1), Vector2(-1, 0)]
+	## Quick callouts for players without a microphone: what the coworker reads on screen.
+	const CALLOUTS := [["여기로!", "모이자"], ["기다려!", "잠깐만"], ["가자!", "출발"], ["고마워!", "감사"], ["도와줘!", "도움 요청"], ["준비됐어!", "언제든"]]
+	## The notes around the hub, clockwise from the top.
+	var choices: Array = CHOICES
 	var choice := -1
 	var color := UiKit.TEAL
 	var _aim := Vector2.ZERO
 	var _t := 0.0
-	var _grow := [0.0, 0.0, 0.0, 0.0]
+	var _grow: Array = []
 
 	func open() -> void:
 		_aim = Vector2.ZERO
 		choice = -1
 		_t = 0.0
+		_grow.resize(choices.size())
+		_grow.fill(0.0)
 		visible = true
 
 	func close() -> int:
@@ -863,13 +878,14 @@ class GestureWheel extends Control:
 		if _aim.length() < 24.0:
 			choice = -1
 		else:
-			choice = posmod(int(round(_aim.angle() / (PI / 2.0))) + 1, 4)
+			var count := choices.size()
+			choice = posmod(int(round((_aim.angle() + PI / 2.0) / (TAU / count))), count)
 
 	func _process(delta: float) -> void:
 		if not visible:
 			return
 		_t = minf(_t + delta * 7.0, 1.0)
-		for i in 4:
+		for i in _grow.size():
 			_grow[i] = move_toward(_grow[i], 1.0 if i == choice else 0.0, delta * 10.0)
 		queue_redraw()
 
@@ -886,18 +902,22 @@ class GestureWheel extends Control:
 		if _aim.length() > 4.0:
 			draw_line(Vector2.ZERO, _aim * 0.3, color, 5.0, true)
 		draw_circle(_aim * 0.3, 7, color)
-		for i in 4:
+		var count := choices.size()
+		# Six notes need a wider ring and smaller notes to stay apart.
+		var reach := 150.0 if count <= 4 else 178.0
+		var base := Vector2(150, 84) if count <= 4 else Vector2(142, 78)
+		for i in mini(count, _grow.size()):
 			var grow: float = _grow[i]
-			var at: Vector2 = DIRECTIONS[i] * (150.0 + grow * 10.0)
-			var note_size := Vector2(150, 84) * (1.0 + grow * 0.15)
+			var at: Vector2 = Vector2.from_angle(-PI / 2.0 + TAU * i / count) * (reach + grow * 10.0)
+			var note_size := base * (1.0 + grow * 0.15)
 			var tilt := (0.05 if i % 2 == 0 else -0.04) * (1.0 + grow)
 			draw_set_transform(center + at * pop, tilt, Vector2(pop, pop))
 			var rect := Rect2(-note_size / 2.0, note_size)
 			var paper := Color("#ffe27a").lerp(color.lightened(0.35), grow)
 			UiKit.box(paper, 6, 8, Vector2(3, 6)).draw(ci, rect)
 			UiKit.tape(self, Vector2(0, rect.position.y + 2), 50, 16, tilt * -2.0, UiKit.TAPE, i + 3)
-			UiKit.centered(self, display, Vector2(0, -8), CHOICES[i][0], 30 + int(grow * 4.0), UiKit.INK)
-			UiKit.centered(self, hand, Vector2(0, 24), CHOICES[i][1], 20, Color(UiKit.INK, 0.7))
+			UiKit.centered(self, display, Vector2(0, -8), choices[i][0], 30 + int(grow * 4.0) - (2 if count > 4 else 0), UiKit.INK)
+			UiKit.centered(self, hand, Vector2(0, 24), choices[i][1], 20, Color(UiKit.INK, 0.7))
 		draw_set_transform(Vector2.ZERO)
 
 

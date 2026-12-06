@@ -28,6 +28,11 @@ const PING_REACH = 8.0
 const PING_GAP = 0.35
 const GESTURE_GAP = 0.9
 const GESTURES = 4
+## Quick callouts: short lines picked on a wheel, for players who do not talk.
+const CALLOUT_GAP = 0.8
+const CALLOUTS = 6
+## The server's notice shown in every lobby, set as `notice` in server.cfg.
+const NOTICE_LENGTH := 160
 const MAX_BUFFER = 48
 ## A server without a room key of its own is open: every copy of the game proves itself with this
 ## shared one instead, and rooms are kept apart by their codes.
@@ -50,6 +55,18 @@ const TICKET_BYTES := 32
 const REJOIN_SECONDS := 45.0
 const REJOIN_GAP := 2.0
 const REJOIN_ATTEMPT := 6.0
+## The seat to come back to is also kept on disk, so a crash or a closed window can still rejoin.
+const REJOIN_PATH := "user://rejoin.cfg"
+const REJOIN_SAVE_GAP := 5.0
+## A player counts as away after this long without any input, or this long in another window.
+const AWAY_SECONDS := 60.0
+const AWAY_UNFOCUSED := 5.0
+## The server reads server.cfg again this often, for a new notice or a maintenance time.
+const CONFIG_CHECK := 5.0
+## Before a maintenance stop no new room opens for this long, and the server waits this long for
+## players to read why before it exits.
+const MAINTENANCE_LOCK := 300
+const MAINTENANCE_GRACE := 2.0
 signal expedition_finished(seconds: int, retries: int)
 
 var server_mode = false
@@ -66,10 +83,31 @@ var join_budget := JOIN_BURST
 var create_budget := CREATE_BURST
 var budget_updated_ms := Time.get_ticks_msec()
 var max_rooms := DEFAULT_MAX_ROOMS
+var notice := ""
+## server.cfg as last read, and the planned maintenance stop as a Unix time (0: none).
+var config_path := ""
+var config_modified := 0
+var _config_wait := CONFIG_CHECK
+var maintenance_at := 0
+var maintenance_started := false
 var longest_step_usec := 0
 var server_frame := 0
-## Client: the room this client is in, and the code it asked for ("" makes a new room).
+## Client: the room this client is in, whether quick join can find it, whether this client
+## is its host (the longest-standing player, who may send a coworker away), and the server notice.
 var room_code := ""
+var room_public := false
+var is_host := false
+var server_notice := ""
+## Seconds until the server's maintenance stop, counted down here; zero when none is planned.
+var maintenance_left := 0.0
+## A lone player's run held by the server while the menu is open.
+var run_paused := false
+## Whether this player and the coworker are away from the keyboard.
+var away := false
+var coworker_away := false
+var _idle := 0.0
+var _unfocused := -1.0
+var _rejoin_save_wait := 0.0
 var auth_nonces: Dictionary = {}
 var update_base := ""
 var update_assets: Dictionary = {}
@@ -147,7 +185,10 @@ func _ready() -> void:
 			view.show_rejoin()
 		elif not playing:
 			view.show_wait("방 정보를 받는 중입니다.")
-		enter_room.rpc_id(1, pending_connect.get("code", ""), pending_connect.get("ticket", ""))
+		if pending_connect.get("quick", false):
+			quick_join.rpc_id(1)
+		else:
+			enter_room.rpc_id(1, pending_connect.get("code", ""), pending_connect.get("ticket", ""))
 	)
 	multiplayer.connection_failed.connect(func() -> void:
 		if rejoin_left > 0.0:
@@ -203,6 +244,15 @@ func _open_server() -> void:
 	if room_key.is_empty():
 		room_key = OPEN_KEY
 	max_rooms = clampi(int(config.get_value("server", "max_rooms", DEFAULT_MAX_ROOMS)), 1, 1000)
+	notice = clean_notice(str(config.get_value("server", "notice", "")))
+	var planned := parse_maintenance(str(config.get_value("server", "maintenance", "")))
+	if planned < 0:
+		_boot_error("Write server.maintenance as \"YYYY-MM-DD HH:MM +09:00\" or leave it empty.")
+		return
+	# A time already gone by is the stop that just happened: the restarted server ignores it.
+	maintenance_at = planned if planned > int(Time.get_unix_time_from_system()) else 0
+	config_path = path
+	config_modified = FileAccess.get_modified_time(path)
 	var transport := str(config.get_value("server", "transport", "enet"))
 	var port = int(config.get_value("server", "port", DEFAULT_PORT))
 	var bind_address = str(config.get_value("server", "bind_address", "*"))
@@ -245,6 +295,80 @@ func _open_server() -> void:
 		return
 	multiplayer.multiplayer_peer = endpoint
 	print("TINY_OFFICE_READY protocol=%s bind=%s %s=%d player_limit=2 rooms=%d open=%s physics_hz=%d" % [PROTOCOL, bind_address, port_name, port, max_rooms, room_key == OPEN_KEY, Engine.physics_ticks_per_second])
+	if maintenance_at > 0:
+		print("TINY_OFFICE_MAINTENANCE_PLANNED in=%d" % _maintenance_seconds())
+
+## "2026-12-05 23:00 +09:00" as a Unix time. Without an offset the server's own time zone is
+## meant. 0 for an empty value, -1 for anything else.
+static func parse_maintenance(text: String) -> int:
+	var parts := text.strip_edges().replace("T", " ").split(" ", false)
+	if parts.is_empty():
+		return 0
+	if parts.size() < 2 or parts.size() > 3:
+		return -1
+	var day := parts[0].split("-")
+	var clock := parts[1].split(":")
+	if day.size() != 3 or clock.size() < 2 or clock.size() > 3:
+		return -1
+	for value in Array(day) + Array(clock):
+		if not value.is_valid_int():
+			return -1
+	var when := {"year": int(day[0]), "month": int(day[1]), "day": int(day[2]), "hour": int(clock[0]), "minute": int(clock[1]), "second": int(clock[2]) if clock.size() == 3 else 0}
+	if when.year < 2000 or when.month < 1 or when.month > 12 or when.day < 1 or when.day > 31 or when.hour > 23 or when.minute > 59 or when.second > 59:
+		return -1
+	var offset_minutes: int = Time.get_time_zone_from_system().bias
+	if parts.size() == 3:
+		var zone := parts[2]
+		if zone == "Z" or zone == "UTC":
+			offset_minutes = 0
+		else:
+			var hours := zone.substr(1).split(":")
+			if not zone[0] in "+-" or hours.size() != 2 or not hours[0].is_valid_int() or not hours[1].is_valid_int():
+				return -1
+			offset_minutes = (int(hours[0]) * 60 + int(hours[1])) * (-1 if zone[0] == "-" else 1)
+	return Time.get_unix_time_from_datetime_dict(when) - offset_minutes * 60
+
+func _maintenance_seconds() -> int:
+	return maxi(0, maintenance_at - int(Time.get_unix_time_from_system()))
+
+## Picks up a changed notice or maintenance time from server.cfg while the server runs.
+func _reload_config() -> void:
+	var modified := FileAccess.get_modified_time(config_path)
+	if modified == config_modified:
+		return
+	config_modified = modified
+	var config := ConfigFile.new()
+	if config.load(config_path) != OK:
+		printerr("TINY_OFFICE_SERVER: Cannot read %s again; keeping the notice and maintenance time." % config_path)
+		return
+	var next_notice := clean_notice(str(config.get_value("server", "notice", "")))
+	if next_notice != notice:
+		notice = next_notice
+		for peer in peer_rooms:
+			server_notice_down.rpc_id(peer, notice)
+		print("TINY_OFFICE_NOTICE length=%d" % notice.length())
+	var planned := parse_maintenance(str(config.get_value("server", "maintenance", "")))
+	if planned < 0:
+		printerr("TINY_OFFICE_SERVER: server.maintenance is not \"YYYY-MM-DD HH:MM +09:00\"; keeping the previous value.")
+		return
+	if planned > 0 and planned <= int(Time.get_unix_time_from_system()):
+		planned = 0
+	if planned != maintenance_at and not maintenance_started:
+		maintenance_at = planned
+		for peer in peer_rooms:
+			maintenance_down.rpc_id(peer, _maintenance_seconds() if maintenance_at > 0 else 0)
+		if maintenance_at > 0:
+			print("TINY_OFFICE_MAINTENANCE_PLANNED in=%d" % _maintenance_seconds())
+		else:
+			print("TINY_OFFICE_MAINTENANCE_CANCELLED")
+
+## At the maintenance time every player is told why and the server exits on its own.
+func _start_maintenance() -> void:
+	maintenance_started = true
+	for peer in peer_rooms:
+		room_refused.rpc_id(peer, "서버 점검을 시작했습니다. 점검이 끝나면 다시 접속해 주세요.")
+	print("TINY_OFFICE_MAINTENANCE rooms=%d" % rooms.size())
+	get_tree().create_timer(MAINTENANCE_GRACE).timeout.connect(func() -> void: get_tree().quit(0))
 
 ## ENet's packet throttle drops a fixed share of unreliable packets once the round trip has
 ## wobbled, and the connection handshake alone is enough to trigger it: voice then lost three
@@ -276,8 +400,9 @@ func valid_key(value: String) -> bool:
 	return true
 
 ## Connects to a server and then makes a new room (empty code) or enters the room with `code`.
+## `quick` instead takes a free seat in any public room, or opens a public room to wait in.
 ## An empty key is for an open server: every copy of the game shares that one.
-func connect_room(address: String, port: int, key: String, skip_offer := false, code := "", ticket := "") -> void:
+func connect_room(address: String, port: int, key: String, skip_offer := false, code := "", ticket := "", quick := false) -> void:
 	if uses_public_server():
 		address = PUBLIC_SERVER
 		port = 443
@@ -317,7 +442,7 @@ func connect_room(address: String, port: int, key: String, skip_offer := false, 
 	if err != OK:
 		view.show_connect("연결을 시작할 수 없습니다. " + error_string(err))
 		return
-	pending_connect = {"address": address, "port": port, "key": key, "code": clean_code(code), "ticket": ticket}
+	pending_connect = {"address": address, "port": port, "key": key, "code": clean_code(code), "ticket": ticket, "quick": quick}
 	multiplayer.multiplayer_peer = endpoint
 	view.show_wait("서버에 연결하는 중입니다.")
 
@@ -342,12 +467,18 @@ func _authorize_client(id: int, data: PackedByteArray) -> void:
 		multiplayer.disconnect_peer(id)
 		return
 	var version := _build_version()
+	# Two builds on the same protocol can still differ in their calls, so only the server's own
+	# build plays. Any other build gets the update when there is one, and a refusal otherwise.
+	var same_build: bool = request[0] == PROTOCOL and request[1] == version
 	var asset: Dictionary = {}
-	if Updates.newer(version, request[1]) and update_assets.has(request[2]) and (request[0] != PROTOCOL or request[3] != true):
+	if not same_build and Updates.newer(version, request[1]) and update_assets.has(request[2]):
 		asset = update_assets[request[2]].duplicate()
 		asset["base_url"] = update_base
-	multiplayer.send_auth(id, Updates.pack(crypto, room_key, SERVER_AUTH, nonce + data, [PROTOCOL, version, asset]))
-	if request[0] == PROTOCOL and asset.is_empty():
+	# Builds released before this check only refuse on a different protocol, so a different build
+	# is told the protocol plus this build's version: they then require the update or say why not.
+	var answer := PROTOCOL if same_build else "%s/%s" % [PROTOCOL, version]
+	multiplayer.send_auth(id, Updates.pack(crypto, room_key, SERVER_AUTH, nonce + data, [answer, version, asset]))
+	if same_build:
 		multiplayer.complete_auth(id)
 
 func _authorize_server(id: int, data: PackedByteArray) -> void:
@@ -367,13 +498,22 @@ func _authorize_server(id: int, data: PackedByteArray) -> void:
 	var response := Updates.unpack(crypto, room_key, SERVER_AUTH, auth_binding, data, 3)
 	if not auth_binding.is_empty() and not response.is_empty() and response[0] is String and response[1] is String and response[2] is Dictionary:
 		var asset: Dictionary = response[2]
-		if Updates.newer(response[1], _build_version()) and Updates.valid_asset(asset, Updates.platform(), response[1]) and Updates.valid_base_url(str(asset.get("base_url", ""))):
-			update_required = response[0] != PROTOCOL
+		var own := _build_version()
+		var same_build: bool = response[0] == PROTOCOL and response[1] == own
+		if Updates.newer(response[1], own) and Updates.valid_asset(asset, Updates.platform(), response[1]) and Updates.valid_base_url(str(asset.get("base_url", ""))):
+			# Only the server's own build can join, so the update is never optional.
+			update_required = true
 			_show_update.call_deferred(response[1], asset)
 			return
-		if asset.is_empty() and response[0] == PROTOCOL:
+		if asset.is_empty() and same_build:
 			auth_binding.clear()
 			multiplayer.complete_auth(id)
+			return
+		if asset.is_empty() and Updates.newer(response[1], own):
+			_connection_lost.call_deferred("서버가 새 버전 %s입니다. 게임을 업데이트한 뒤 접속해 주세요." % response[1])
+			return
+		if asset.is_empty() and Updates.newer(own, response[1]):
+			_connection_lost.call_deferred("서버가 아직 %s 버전입니다. 서버가 업데이트되면 다시 접속해 주세요." % response[1])
 			return
 	_connection_lost.call_deferred("서버와 게임 빌드가 다르거나 업데이트 응답이 올바르지 않습니다.")
 
@@ -429,6 +569,8 @@ func _peer_left(id: int) -> void:
 	code_misses.erase(id)
 	signal_times.erase("ping%d" % id)
 	signal_times.erase("gesture%d" % id)
+	signal_times.erase("callout%d" % id)
+	signal_times.erase("away%d" % id)
 	_remove_from_room(id, Time.get_ticks_msec() + int(REJOIN_SECONDS * 1000.0))
 	print("TINY_OFFICE_LEAVE players=%d" % peer_rooms.size())
 
@@ -458,6 +600,9 @@ func enter_room(code, ticket) -> void:
 		room_refused.rpc_id(sender, "서버에 접속 요청이 많습니다. 잠시 뒤 다시 시도해 주세요.")
 		return
 	if code.is_empty():
+		if _maintenance_near():
+			room_refused.rpc_id(sender, "곧 서버 점검이 시작되어 새 방을 만들 수 없습니다.")
+			return
 		if rooms.size() >= max_rooms:
 			room_refused.rpc_id(sender, "서버의 방이 모두 찼습니다. 잠시 뒤 다시 시도해 주세요.")
 			return
@@ -473,12 +618,50 @@ func enter_room(code, ticket) -> void:
 		if room.peer_ids.is_empty() or room.full():
 			room_refused.rpc_id(sender, "지금은 이 방에 빈자리가 없습니다.")
 			return
+	_seat_newcomer(sender, room, false)
+
+## Any public room with one player and a free seat, the lobby first; otherwise a new public room
+## for the next player who asks. Rooms made with a code never show up here.
+@rpc("any_peer", "call_remote", "reliable")
+func quick_join() -> void:
+	if not server_mode:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	if not admission_deadlines.has(sender):
+		return
+	var now := Time.get_ticks_msec()
+	var room = null
+	for candidate in rooms.values():
+		if not candidate.public or candidate.peer_ids.size() != 1:
+			continue
+		candidate.expire_reservations(now)
+		if candidate.full():
+			continue
+		if room == null or (candidate.phase == Room.Phase.LOBBY and room.phase != Room.Phase.LOBBY):
+			room = candidate
+	if not _take_admission_budget(room == null, now):
+		room_refused.rpc_id(sender, "서버에 접속 요청이 많습니다. 잠시 뒤 다시 시도해 주세요.")
+		return
+	if room == null and _maintenance_near():
+		room_refused.rpc_id(sender, "곧 서버 점검이 시작되어 새 방을 만들 수 없습니다.")
+		return
+	if room == null and rooms.size() >= max_rooms:
+		room_refused.rpc_id(sender, "서버의 방이 모두 찼습니다. 잠시 뒤 다시 시도해 주세요.")
+		return
+	_seat_newcomer(sender, room, true)
+
+func _maintenance_near() -> bool:
+	return maintenance_started or (maintenance_at > 0 and _maintenance_seconds() <= MAINTENANCE_LOCK)
+
+## A new player with a fresh rejoin ticket, in `room` or in a new one.
+func _seat_newcomer(sender: int, room, public: bool) -> void:
 	var new_ticket := crypto.generate_random_bytes(TICKET_BYTES)
 	if new_ticket.size() != TICKET_BYTES:
 		room_refused.rpc_id(sender, "방에 들어갈 수 없습니다. 잠시 뒤 다시 시도해 주세요.")
 		return
 	if room == null:
 		room = _open_room()
+		room.public = public
 	_admit(sender, room, room.open_seat(), new_ticket.hex_encode())
 
 ## The tunnel origin shares one address. These budgets persist across transport connections.
@@ -501,7 +684,11 @@ func _admit(sender: int, room, seat: int, ticket: String) -> void:
 	admission_deadlines.erase(sender)
 	code_misses.erase(sender)
 	peer_rooms[sender] = room
-	room_entered.rpc_id(sender, room.code, ticket)
+	room_entered.rpc_id(sender, room.code, ticket, room.public)
+	if not notice.is_empty():
+		server_notice_down.rpc_id(sender, notice)
+	if maintenance_at > 0:
+		maintenance_down.rpc_id(sender, _maintenance_seconds())
 	room.add_peer(sender, seat, ticket)
 	print("TINY_OFFICE_ROOM players=%d rooms=%d" % [room.peer_ids.size(), rooms.size()])
 
@@ -517,17 +704,26 @@ static func clean_code(code: String) -> String:
 			return ""
 	return result if result.length() == CODE_LENGTH else ""
 
+## The notice as one line of plain text, cut to NOTICE_LENGTH.
+static func clean_notice(text: String) -> String:
+	var line := " ".join(text.strip_edges().split("\n", false)).strip_edges()
+	return line.substr(0, NOTICE_LENGTH)
+
 ## "K7P2QX" shown as "K7P-2QX".
 static func show_code(code: String) -> String:
 	return code if code.length() != CODE_LENGTH else code.substr(0, 3) + "-" + code.substr(3)
 
-func _open_room():
+func _new_code() -> String:
 	var code := ""
 	while code.is_empty() or rooms.has(code):
 		code = ""
 		var bytes := crypto.generate_random_bytes(CODE_LENGTH)
 		for value in bytes:
 			code += CODE_LETTERS[value % CODE_LETTERS.length()]
+	return code
+
+func _open_room():
+	var code := _new_code()
 	var room = Room.new()
 	room.code = code
 	room.session = self
@@ -541,9 +737,187 @@ func _close_room(room) -> void:
 	room.queue_free()
 
 @rpc("authority", "call_remote", "reliable")
-func room_entered(code: String, ticket: String) -> void:
+func room_entered(code: String, ticket: String, public: bool) -> void:
 	room_code = code
+	room_public = public
 	pending_connect["ticket"] = ticket
+	# The server starts everyone present; a player still away says so again on the next frame.
+	away = false
+	coworker_away = false
+
+## The room got a new code after a coworker was sent away; the old one no longer opens it.
+@rpc("authority", "call_remote", "reliable")
+func room_renamed(code: String, public: bool) -> void:
+	room_code = code
+	room_public = public
+	if not _last_room.is_empty():
+		_last_room["code"] = code
+		_save_rejoin()
+	view.show_room_code()
+
+@rpc("authority", "call_remote", "reliable")
+func room_host(host: bool) -> void:
+	if is_host != host:
+		is_host = host
+		view.show_room_code()
+
+@rpc("authority", "call_remote", "reliable")
+func server_notice_down(text) -> void:
+	if text is String:
+		server_notice = clean_notice(text)
+		view.show_notice(server_notice)
+
+## Seconds until the server stops for maintenance, or 0 when the stop was called off.
+@rpc("authority", "call_remote", "reliable")
+func maintenance_down(seconds: int) -> void:
+	maintenance_left = float(clampi(seconds, 0, 7 * 86400))
+	view.show_maintenance(maintenance_left)
+
+## The server held or let go of this lone player's run.
+@rpc("authority", "call_remote", "reliable")
+func pause_down(id: int, on: bool) -> void:
+	if id != expedition_id or not playing:
+		return
+	run_paused = on
+	view.update_pause_note()
+
+## Opens or closes the menu during a run. A player alone asks the server to hold the run.
+func set_paused(on: bool) -> void:
+	suppress_input = on
+	if playing:
+		pause_up.rpc_id(1, expedition_id, on)
+	view.show_pause(on)
+
+@rpc("any_peer", "call_remote", "reliable")
+func pause_up(id: int, on: bool) -> void:
+	if not server_mode:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	var room = peer_rooms.get(sender)
+	if room != null:
+		room.set_paused(sender, id, on)
+
+@rpc("any_peer", "call_remote", "reliable")
+func away_up(on: bool) -> void:
+	if not server_mode:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	var room = peer_rooms.get(sender)
+	var key := "away%d" % sender
+	var now := Time.get_ticks_msec()
+	if room == null or now - int(signal_times.get(key, -100000)) < 250:
+		return
+	signal_times[key] = now
+	room.set_away(sender, on)
+
+@rpc("authority", "call_remote", "reliable")
+func away_down(on: bool) -> void:
+	if coworker_away != on:
+		coworker_away = on
+		view.show_coworker_away(on)
+
+## Marks this player away or back, and tells the room.
+func set_away(on: bool) -> void:
+	away = on
+	if _connected() and not room_code.is_empty():
+		away_up.rpc_id(1, on)
+
+func _connected() -> bool:
+	var connection := multiplayer.multiplayer_peer
+	return connection != null and connection.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
+
+## Without input for a minute, or in another window for a few seconds, the player is away.
+func _step_away(delta: float) -> void:
+	if room_code.is_empty() or not _connected():
+		return
+	_idle += delta
+	if _unfocused >= 0.0:
+		_unfocused += delta
+	# Headless test clients never get input; they set the state themselves.
+	if DisplayServer.get_name() == "headless":
+		return
+	var now_away := _idle > AWAY_SECONDS or _unfocused > AWAY_UNFOCUSED
+	if now_away != away:
+		set_away(now_away)
+
+func _input(event: InputEvent) -> void:
+	if not server_mode and (event is InputEventKey or event is InputEventMouseButton or event is InputEventMouseMotion):
+		_idle = 0.0
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		_unfocused = 0.0
+	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		_unfocused = -1.0
+		_idle = 0.0
+
+## The seat to return to, kept on disk while connected so it outlives a crash.
+func _save_rejoin() -> void:
+	if server_mode or str(_last_room.get("ticket", "")).is_empty() or str(_last_room.get("code", "")).is_empty():
+		return
+	var file := ConfigFile.new()
+	for key in ["address", "port", "key", "code", "ticket"]:
+		file.set_value("rejoin", key, _last_room[key])
+	file.set_value("rejoin", "seen", int(Time.get_unix_time_from_system()))
+	file.save(REJOIN_PATH)
+
+func _forget_rejoin() -> void:
+	if FileAccess.file_exists(REJOIN_PATH):
+		DirAccess.remove_absolute(REJOIN_PATH)
+
+## The seat saved by a game that ended without leaving, while the server may still hold it.
+func saved_rejoin() -> Dictionary:
+	var file := ConfigFile.new()
+	if server_mode or file.load(REJOIN_PATH) != OK:
+		return {}
+	var room := {}
+	for key in ["address", "port", "key", "code", "ticket", "seen"]:
+		room[key] = file.get_value("rejoin", key, null)
+	var since := int(Time.get_unix_time_from_system()) - int(room.seen if room.seen is int else 0)
+	if not room.address is String or not room.port is int or not room.key is String or not room.code is String \
+			or not room.ticket is String or room.ticket.length() != TICKET_BYTES * 2 or since < -60 or since > REJOIN_SECONDS:
+		_forget_rejoin()
+		return {}
+	room["left"] = REJOIN_SECONDS - maxi(0, since)
+	return room
+
+## Goes back to the saved seat, with the same retries as after a dropped connection.
+func resume_saved_room() -> void:
+	var room := saved_rejoin()
+	if room.is_empty():
+		view.show_connect("예약된 자리가 만료되었습니다. 방 코드로 다시 참가해 주세요.")
+		return
+	_last_room = {"address": room.address, "port": room.port, "key": room.key, "code": room.code, "ticket": room.ticket, "quick": false}
+	# The server keeps the seat from when it noticed the drop, which may be a little later.
+	rejoin_left = maxf(8.0, float(room.left) + 5.0)
+	rejoin_tries = 0
+	_rejoin_wait = 0.0
+	_rejoin_attempt = 0.0
+	view.show_rejoin()
+
+## The host sends the coworker away. The room then gets a new code, so the old invite stops
+## working, and it leaves quick join: a stranger who got in cannot simply come back.
+@rpc("any_peer", "call_remote", "reliable")
+func kick_coworker() -> void:
+	if not server_mode:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	var room = peer_rooms.get(sender)
+	if room == null or room.peer_ids.size() < 2 or room.peer_ids[0] != sender:
+		return
+	var target: int = room.peer_ids[1]
+	room_refused.rpc_id(target, "방장이 방에서 내보냈습니다.")
+	rooms.erase(room.code)
+	room.code = _new_code()
+	room.public = false
+	rooms[room.code] = room
+	room_renamed.rpc_id(sender, room.code, false)
+	peer_rooms.erase(target)
+	room.remove_peer(target, 0)
+	# The client hangs up itself once it has read why. A link dropped from here would be taken
+	# for a lost connection, and the reason with it; a client that stays is let go in a moment.
+	admission_deadlines[target] = Time.get_ticks_msec() + ADMISSION_TIMEOUT_MS
+	print("TINY_OFFICE_KICK rooms=%d" % rooms.size())
 
 @rpc("authority", "call_remote", "reliable")
 func room_refused(reason: String, retry := false) -> void:
@@ -590,6 +964,7 @@ func _server_dropped() -> void:
 	_close_connection()
 	playing = false
 	suppress_input = false
+	run_paused = false
 	_clear_runners()
 	rejoin_left = REJOIN_SECONDS
 	rejoin_tries = 0
@@ -649,6 +1024,9 @@ func _remember_connection() -> void:
 		_last_room = pending_connect.duplicate()
 	if not _last_room.is_empty() and not room_code.is_empty():
 		_last_room["code"] = room_code
+	if rejoin_left > 0.0 or _rejoin_save_wait <= 0.0:
+		_rejoin_save_wait = REJOIN_SAVE_GAP
+		_save_rejoin()
 	rejoin_left = 0.0
 	if server_mode or client_history == null or pending_connect.is_empty():
 		return
@@ -667,6 +1045,16 @@ func _close_connection() -> void:
 func _connection_lost(message: String) -> void:
 	rejoin_left = 0.0
 	room_code = ""
+	room_public = false
+	is_host = false
+	server_notice = ""
+	view.show_notice("")
+	maintenance_left = 0.0
+	view.show_maintenance(0.0)
+	run_paused = false
+	away = false
+	coworker_away = false
+	_forget_rejoin()
 	_last_room.clear()
 	_ack_rtt = -1.0
 	_close_connection()
@@ -801,6 +1189,9 @@ func room_status(generation: int, participants: int, ready, own: int) -> void:
 	_remember_connection()
 	expedition_id = generation
 	playing = false
+	run_paused = false
+	if participants < 2:
+		coworker_away = false
 	_clear_runners()
 	var flags: Array = []
 	if ready is Array:
@@ -830,6 +1221,7 @@ func begin_expedition(id: int, assignment: int, at: Vector3, progress: Dictionar
 	jump_count = 0
 	seen_respawns = 0
 	suppress_input = false
+	run_paused = false
 	camera_yaw = -PI / 2.0
 	camera_pitch = 0.08
 	_spawn_runners()
@@ -852,6 +1244,7 @@ func show_result(id: int, seconds: int, retries: int, ready: int, participants: 
 		return
 	expedition_id = id
 	playing = false
+	run_paused = false
 	_clear_runners()
 	view.show_result(seconds, retries)
 	view.update_replay(ready, participants, own_ready)
@@ -878,6 +1271,13 @@ func send_gesture(kind: int) -> void:
 	runners[slot].gesture(kind, camera_yaw, camera_pitch)
 	view.show_gesture(slot, kind)
 	gesture_up.rpc_id(1, expedition_id, kind, camera_yaw, camera_pitch)
+
+## A callout picked on the wheel: a bubble over your own worker, and a line for the coworker.
+func send_callout(kind: int) -> void:
+	if slot < 0 or not playing or kind < 0 or kind >= CALLOUTS:
+		return
+	view.show_callout(slot, kind, false)
+	callout_up.rpc_id(1, expedition_id, kind)
 
 ## Pings and gestures are only passed on: in the room, during a run, from a seated player, at a
 ## sane rate and with values that make sense. Nothing in the run depends on them.
@@ -937,6 +1337,24 @@ func gesture_down(id: int, seat: int, kind: int, yaw, pitch) -> void:
 		return
 	runners[seat].gesture(kind, yaw, pitch)
 	view.show_gesture(seat, kind)
+
+@rpc("any_peer", "call_remote", "reliable")
+func callout_up(id: int, kind: int) -> void:
+	if kind < 0 or kind >= CALLOUTS:
+		return
+	var room = _signal_sender(id, "callout", CALLOUT_GAP)
+	if room == null:
+		return
+	var sender := multiplayer.get_remote_sender_id()
+	var seat: int = room.seats.find(sender)
+	for peer in room.peer_ids:
+		if peer != sender:
+			callout_down.rpc_id(peer, id, seat, kind)
+
+@rpc("authority", "call_remote", "reliable")
+func callout_down(id: int, seat: int, kind: int) -> void:
+	if playing and id == expedition_id and seat != slot and seat >= 0 and seat < 2 and kind >= 0 and kind < CALLOUTS:
+		view.show_callout(seat, kind, true)
 
 @rpc("any_peer", "call_remote", "reliable")
 func interact(id: int) -> void:
@@ -1001,13 +1419,19 @@ func _state_shape_ok(bodies: Array, shared: Array) -> bool:
 func _physics_process(delta: float) -> void:
 	if server_mode:
 		_server_step(delta)
-	elif playing:
+	elif playing and not run_paused:
 		_client_step(delta)
 
 ## Every room's tick, then rooms that stayed empty past the grace period close.
 func _server_step(delta: float) -> void:
 	var started_usec := Time.get_ticks_usec()
 	var now := Time.get_ticks_msec()
+	_config_wait -= delta
+	if _config_wait <= 0.0 and not config_path.is_empty():
+		_config_wait = CONFIG_CHECK
+		_reload_config()
+	if maintenance_at > 0 and not maintenance_started and _maintenance_seconds() <= 0:
+		_start_maintenance()
 	for id in admission_deadlines.keys():
 		if admission_deadlines[id] <= now:
 			admission_deadlines.erase(id)
@@ -1103,6 +1527,9 @@ func _update_feedback(progress: Dictionary, previous: Dictionary, coworker: bool
 	if remote_visible != coworker:
 		view.notify("동료가 합류했습니다." if coworker else "동료가 방을 나갔습니다.")
 		view.play_sound("join" if coworker else "leave")
+		# Left alone with the menu open: now the run can be held.
+		if not coworker and suppress_input:
+			pause_up.rpc_id(1, expedition_id, true)
 	elif progress.checkpoint and not previous.checkpoint:
 		view.notify("책상 체크포인트에 도착했습니다.")
 		view.play_sound("deliver")
@@ -1117,6 +1544,14 @@ func _process(delta: float) -> void:
 	view.tick(delta)
 	if rejoin_left > 0.0:
 		_step_rejoin(delta)
+	_step_away(delta)
+	if maintenance_left > 0.0:
+		maintenance_left = maxf(0.0, maintenance_left - delta)
+	if rejoin_left <= 0.0 and not _last_room.is_empty() and _connected():
+		_rejoin_save_wait -= delta
+		if _rejoin_save_wait <= 0.0:
+			_rejoin_save_wait = REJOIN_SAVE_GAP
+			_save_rejoin()
 	if not playing:
 		if voice != null:
 			voice.place(view.camera.global_position)
@@ -1150,8 +1585,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if server_mode or not playing:
 		return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
-		suppress_input = not suppress_input
-		view.show_pause(suppress_input)
+		set_paused(not suppress_input)
 		return
 	if suppress_input:
 		return

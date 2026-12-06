@@ -94,7 +94,19 @@ var _live_meter
 var _rebinding := &""
 var _rebind_button
 var gesture_wheel
+var callout_wheel
 var ping_pointer
+## The server's notice, taped to the wall beside the lobby sheet.
+var notice_note
+var _notice_text: Label
+## "Saved" slip for screenshots; it sits over the menus as well as the run.
+var photo_slip
+## The countdown to the server's maintenance stop, and the note offering the seat a crashed or
+## closed game left behind.
+var maintenance_note
+var _maintenance_text: Label
+var rejoin_note
+var _pause_note: Label
 var _first_person := true
 var _help_text := ""
 var _help_age := 0.0
@@ -182,6 +194,46 @@ func configure(owner_node: Node3D) -> void:
 	intercom.offset_top = -122
 	intercom.offset_bottom = -30
 	intercom.rotation = -0.015
+	notice_note = UiKit.StickyNote.new()
+	notice_note.name = "ServerNotice"
+	notice_note.color = Color("#c9e8ff")
+	notice_note.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	notice_note.visible = false
+	notice_note.position = Vector2(46, 40)
+	notice_note.rotation = -0.025
+	notice_note.custom_minimum_size.x = 380
+	overlay.add_child(notice_note)
+	var notice_box = VBoxContainer.new()
+	notice_box.add_theme_constant_override("separation", 2)
+	notice_note.add_child(notice_box)
+	_label(notice_box, "서버 공지", 22, Color(INK, 0.6))
+	_notice_text = _label(notice_box, "", 26, INK)
+	_notice_text.custom_minimum_size.x = 336
+	# Korean wraps between words here, not in the middle of one.
+	_notice_text.autowrap_mode = TextServer.AUTOWRAP_WORD
+	maintenance_note = UiKit.StickyNote.new()
+	maintenance_note.name = "Maintenance"
+	maintenance_note.color = Color("#ffc59a")
+	maintenance_note.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	maintenance_note.visible = false
+	maintenance_note.rotation = 0.02
+	root.add_child(maintenance_note)
+	maintenance_note.anchor_left = 0.5
+	maintenance_note.anchor_right = 0.5
+	# Left of centre, clear of the clipboard on the right.
+	maintenance_note.offset_left = -420
+	maintenance_note.offset_right = -80
+	maintenance_note.offset_top = 8
+	_maintenance_text = _label(maintenance_note, "", 26, UiKit.RED_INK, "Display")
+	_maintenance_text.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	photo_slip = UiKit.Slip.new()
+	photo_slip.name = "PhotoSlip"
+	photo_slip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	photo_slip.visible = false
+	root.add_child(photo_slip)
+	photo_slip.anchor_right = 1.0
+	photo_slip.offset_top = 70
+	photo_slip.offset_bottom = 230
 	_refresh_keys()
 	history = session.get("client_history")
 	var last: Dictionary = history.latest() if history != null else {}
@@ -301,7 +353,12 @@ func _clear_form() -> void:
 	overlay.show()
 	stamp_mark.visible = false
 	logo.visible = screen in ["connect", "wait", "update", "settings"] and _preview_mode == ""
+	notice_note.visible = screen in ["lobby", "result"] and not _notice_text.text.is_empty()
 	_wait_dots = null
+	_pause_note = null
+	if rejoin_note != null and is_instance_valid(rejoin_note):
+		rejoin_note.queue_free()
+	rejoin_note = null
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	# The clipboard slides in from the right with a little swing.
 	_sheet_slide = 1.0
@@ -412,10 +469,31 @@ func show_connect(message: String) -> void:
 	enter.font_size = 22
 	enter.custom_minimum_size = Vector2(88, 46)
 	enter.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	# Or no code at all: a free seat in any public room, or a public room to wait in.
+	var quick_row = HBoxContainer.new()
+	quick_row.add_theme_constant_override("separation", 12)
+	form.add_child(quick_row)
+	var quick = _button(quick_row, "빠른 참가", func() -> void:
+		room_code_text = code_input.text.strip_edges()
+		if fixed:
+			session.connect_room(address, 443, "", false, "", "", true)
+			return
+		var values := _connection_values(host_input.text, port_input.text, key_input.text)
+		address = str(values["address"])
+		port = str(values["port"])
+		room = str(values["key"])
+		session.connect_room(address, int(port) if port.is_valid_int() else 0, room, false, "", "", true)
+	, false, UiKit.PEN)
+	quick.name = "QuickJoin"
+	quick.font_size = 20
+	quick.custom_minimum_size = Vector2(150, 38)
+	var quick_note = _label(quick_row, "공개 방의 빈자리로 바로 들어갑니다.", 20, MUTED)
+	quick_note.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 
 	if not fixed:
 		_render_recent(recent_box, host_input, port_input, key_input)
 		update_port.call()
+	_offer_saved_room()
 	release_button = _button(form, "", session.show_release_update, false, UiKit.ORANGE.darkened(0.2))
 	set_release_offer(str(session.release_offer.get("version", "")))
 	var footer = HBoxContainer.new()
@@ -431,6 +509,39 @@ func show_connect(message: String) -> void:
 		code_input.grab_focus()
 	else:
 		host_input.grab_focus()
+
+## A game that crashed or was closed in a room left its seat on disk: a note offers it back.
+func _offer_saved_room() -> void:
+	var saved: Dictionary = session.saved_rejoin()
+	if saved.is_empty():
+		return
+	rejoin_note = UiKit.StickyNote.new()
+	rejoin_note.name = "RejoinNote"
+	rejoin_note.color = Color("#bfeab0")
+	rejoin_note.rotation = -0.03
+	rejoin_note.position = Vector2(70, 330)
+	rejoin_note.custom_minimum_size.x = 330
+	overlay.add_child(rejoin_note)
+	var box = VBoxContainer.new()
+	box.add_theme_constant_override("separation", 4)
+	rejoin_note.add_child(box)
+	_label(box, "방금 있던 방", 22, Color(INK, 0.6))
+	_label(box, session.show_code(str(saved.code)), 34, INK, "Display")
+	_label(box, "자리가 %d초 더 비워져 있습니다." % ceili(float(saved.left)), 20, MUTED)
+	var row = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 14)
+	box.add_child(row)
+	var back = _button(row, "자리로 돌아가기", session.resume_saved_room)
+	back.name = "ResumeRoom"
+	back.font_size = 22
+	back.custom_minimum_size = Vector2(170, 46)
+	var drop = _link(row, "잊기", func() -> void:
+		session._forget_rejoin()
+		rejoin_note.queue_free()
+		rejoin_note = null
+	, UiKit.RED_INK)
+	drop.name = "ForgetRoom"
+	drop.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 
 func set_release_offer(version: String) -> void:
 	if screen == "connect" and is_instance_valid(release_button):
@@ -580,7 +691,8 @@ func show_lobby(participants: int, ready: Array = [], own := -1, rebuild := fals
 		var line = HBoxContainer.new()
 		line.add_theme_constant_override("separation", 12)
 		tag.add_child(line)
-		var caption = _label(line, "방 코드", 22, Color(INK, 0.6))
+		var caption = _label(line, "공개 방" if session.room_public else "방 코드", 22, Color(INK, 0.6))
+		caption.name = "CodeCaption"
 		caption.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		var shown = _label(line, session.show_code(code), 34, INK, "Display")
 		shown.name = "CodeText"
@@ -627,7 +739,7 @@ func show_lobby(participants: int, ready: Array = [], own := -1, rebuild := fals
 	_lobby_button.name = "ReadyButton"
 	_lobby_button.font_size = 30
 	_lobby_button.custom_minimum_size.y = 68
-	_link(form, "방 나가기", session.leave_room, UiKit.RED_INK)
+	_leave_row(participants)
 	_update_lobby(participants, ready, own)
 	if joined:
 		play_sound("join")
@@ -639,7 +751,8 @@ func _update_lobby(participants: int, ready: Array, own: int) -> void:
 		var filled := seat < participants
 		var is_ready: bool = filled and seat < ready.size() and ready[seat]
 		var you := " (나)" if seat == own and participants > 1 else ""
-		label.text = "%dP%s · %s" % [seat + 1, you, "준비 완료" if is_ready else ("대기 중" if filled else "빈자리")]
+		var away: bool = filled and seat != own and session.coworker_away and not is_ready
+		label.text = "%dP%s · %s" % [seat + 1, you, "준비 완료" if is_ready else ("자리 비움" if away else ("대기 중" if filled else "빈자리"))]
 		label.add_theme_color_override("font_color", UiKit.GREEN_INK if is_ready else (INK if filled else Color(INK, 0.45)))
 	var mine: bool = own >= 0 and own < ready.size() and ready[own]
 	if participants < 2:
@@ -659,6 +772,77 @@ func _update_lobby(participants: int, ready: Array, own: int) -> void:
 			_lobby_hint.text = "동료가 준비하면 바로 출발합니다."
 		else:
 			_lobby_hint.text = "둘 다 준비하면 출발합니다."
+
+## "방 나가기", and for the host with a coworker in the room, a two-press "send away".
+func _leave_row(participants: int) -> void:
+	var row = HBoxContainer.new()
+	row.name = "LeaveRow"
+	form.add_child(row)
+	_link(row, "방 나가기", session.leave_room, UiKit.RED_INK).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if not session.is_host or participants < 2:
+		return
+	var kick = _link(row, "동료 내보내기", func() -> void: pass, UiKit.RED_INK)
+	kick.name = "KickCoworker"
+	kick.pressed.connect(func() -> void:
+		if kick.has_meta("armed"):
+			session.kick_coworker.rpc_id(1)
+			kick.disabled = true
+			return
+		kick.set_meta("armed", true)
+		kick.text = "정말 내보낼까요?"
+	)
+
+## The code tag and host links follow the server: a new code after a kick, a new host after a leave.
+func show_room_code() -> void:
+	match screen:
+		"lobby":
+			show_lobby(_lobby_state[0], _lobby_state[1], _lobby_state[2], true)
+		"pause":
+			show_pause(true)
+		"result":
+			var row = form.get_node_or_null("LeaveRow")
+			if row != null:
+				var at: int = row.get_index()
+				form.remove_child(row)
+				row.queue_free()
+				_leave_row(2)
+				form.move_child(form.get_child(form.get_child_count() - 1), at)
+
+func show_notice(text: String) -> void:
+	_notice_text.text = text
+	notice_note.visible = screen in ["lobby", "result"] and not text.is_empty()
+
+## Starts or ends the maintenance countdown; tick keeps the time on the note current.
+func show_maintenance(seconds: float) -> void:
+	maintenance_note.visible = seconds > 0.0
+	_update_maintenance()
+
+func _update_maintenance() -> void:
+	var left: float = session.maintenance_left
+	maintenance_note.visible = left > 0.0 and screen not in ["connect", "update", "settings", "wait"]
+	if not maintenance_note.visible:
+		return
+	var whole := ceili(left)
+	if whole >= 3600:
+		_maintenance_text.text = "서버 점검 %d시간 %d분 뒤" % [whole / 3600, (whole % 3600) / 60]
+	else:
+		_maintenance_text.text = "서버 점검까지 %d:%02d" % [whole / 60, whole % 60]
+
+## The coworker went away from the keyboard or came back.
+func show_coworker_away(on: bool) -> void:
+	match screen:
+		"lobby":
+			_update_lobby(_lobby_state[0], _lobby_state[1], _lobby_state[2])
+		"result":
+			if replay_status != null and is_instance_valid(replay_status):
+				_replay_away()
+		"play", "pause":
+			notify("동료가 자리를 비웠습니다." if on else "동료가 돌아왔습니다.")
+	_nametag.text = "동료 · 자리 비움" if on else "동료"
+
+func _replay_away() -> void:
+	var line: String = replay_status.text.split(" · ")[0]
+	replay_status.text = line + (" · 동료 자리 비움" if session.coworker_away else "")
 
 ## The first lobby lets the player choose if and how to send voice.
 func _voice_question(participants: int) -> void:
@@ -710,13 +894,18 @@ func show_result(seconds: int, retries: int) -> void:
 	play_sound("finish")
 	replay_status = _label(form, "", 24, MUTED)
 	replay_button = _button(form, "다시 탐험하기", func(): session.request_expedition.rpc_id(1, session.expedition_id))
-	_link(form, "방 나가기", session.leave_room, UiKit.RED_INK)
+	_leave_row(2)
 	stamp_mark.visible = true
 	stamp_mark.slam()
 
 func update_replay(ready: int, participants: int, own_ready: bool) -> void:
+	# The result sheet is built before the server says who is still here.
+	var kick = form.find_child("KickCoworker", true, false)
+	if kick != null:
+		kick.visible = participants > 1
 	replay_status.visible = participants > 1
 	replay_status.text = "다시 탐험 %d/%d" % [ready, participants]
+	_replay_away()
 	replay_button.disabled = own_ready
 	replay_button.text = "동료 기다리는 중" if own_ready else "다시 탐험하기"
 	replay_button.queue_redraw()
@@ -743,8 +932,10 @@ func show_pause(pause: bool) -> void:
 	_clear_form()
 	hud.hide()
 	_title(form, "잠깐 멈춤")
-	_label(form, "탐험은 계속 진행됩니다.", 24, MUTED)
-	_button(form, "돌아가기", func(): session.suppress_input = false; show_play())
+	_pause_note = _label(form, "", 24, MUTED)
+	_pause_note.name = "PauseNote"
+	update_pause_note()
+	_button(form, "돌아가기", func(): session.set_paused(false))
 	_button(form, "설정", func(): show_settings("pause"), false, UiKit.PEN)
 	var voice = _voice()
 	if voice != null and voice.available:
@@ -775,7 +966,18 @@ func show_pause(pause: bool) -> void:
 		if link.loss >= 0.0:
 			line += " · 손실 %d%%" % roundi(link.loss * 100.0)
 		_label(form, line, 22, MUTED).name = "LinkLine"
-	_link(form, "방 나가기", session.leave_room, UiKit.RED_INK)
+	_leave_row(2 if session.get("remote_visible") == true else 1)
+
+## Whether the run waits: held by the server for a lone player, otherwise it goes on.
+func update_pause_note() -> void:
+	if _pause_note == null or not is_instance_valid(_pause_note):
+		return
+	if session.get("run_paused") == true:
+		_pause_note.text = "혼자 있어서 탐험을 멈췄습니다."
+		_pause_note.add_theme_color_override("font_color", UiKit.GREEN_INK)
+	else:
+		_pause_note.text = "동료와 함께라 탐험은 계속 진행됩니다." if session.get("remote_visible") == true else "탐험은 계속 진행됩니다."
+		_pause_note.add_theme_color_override("font_color", MUTED)
 
 func show_settings(back: String, page := "general") -> void:
 	_settings_back = back
@@ -784,16 +986,18 @@ func show_settings(back: String, page := "general") -> void:
 	hud.hide()
 	_title(form, "환경 설정")
 	var tabs = HBoxContainer.new()
-	tabs.add_theme_constant_override("separation", 12)
+	tabs.add_theme_constant_override("separation", 8)
 	form.add_child(tabs)
-	for tab in [["general", "기본"], ["screen", "화면"], ["controls", "조작"], ["voice", "음성"]]:
+	for tab in [["general", "기본"], ["screen", "화면"], ["sound", "소리"], ["controls", "조작"], ["voice", "음성"]]:
 		var stamp = _button(tabs, tab[1], func() -> void: show_settings(back, tab[0]), tab[0] == page, UiKit.PEN)
 		stamp.name = "Tab" + tab[0].capitalize()
 		stamp.font_size = 22
-		stamp.custom_minimum_size = Vector2(110, 46)
+		stamp.custom_minimum_size = Vector2(84, 46)
 	match page:
 		"voice":
 			_voice_settings()
+		"sound":
+			_sound_settings()
 		"controls":
 			_controls_settings()
 		"screen":
@@ -809,21 +1013,10 @@ func show_settings(back: String, page := "general") -> void:
 	)
 
 func _general_settings() -> void:
-	_slider_row("시야각", 60.0, 95.0, 1.0, settings.fov, func(value):
+	_ruler_line("Fov", "시야각", 60.0, 95.0, settings.fov, func(value):
 		settings.fov = value
 		camera.fov = value
-	, func(value): return "%d°" % int(value))
-	_slider_row("음량", 0.0, 1.0, 0.05, settings.volume, func(value):
-		settings.volume = value
-		settings.apply_system()
-	, func(value): return "%d%%" % int(round(value * 100.0)))
-	_device_row("OutputDevice", "출력 장치", AudioServer.get_output_device_list(), settings.output_device, func(device: String) -> void:
-		settings.output_device = device
-		settings.apply_system()
-		if _voice() != null:
-			# Echo cancellation measures the new device's delay.
-			_voice().apply_settings()
-	)
+	, func(value): return "%d°" % int(round(value)), 1.0)
 	var full = UiKit.PenCheck.new()
 	full.text = "전체 화면"
 	full.custom_minimum_size.x = 150
@@ -851,9 +1044,74 @@ func _general_settings() -> void:
 		stamp.font_size = 22
 		stamp.custom_minimum_size = Vector2(96, 48)
 		stamps.append(stamp)
+	# For players who get motion sick or are bothered by flashing.
+	_ruler_line("Shake", "화면 흔들림", 0.0, 1.0, settings.shake, func(value):
+		settings.shake = value
+	, func(value): return "끔" if value <= 0.0 else "%d%%" % int(round(value * 100.0)), 0.1)
+	var calm = UiKit.PenCheck.new()
+	calm.name = "CalmFlash"
+	calm.text = "번쩍임·붉은 깜빡임 줄이기"
+	calm.button_pressed = settings.calm_flash
+	form.add_child(calm)
+	calm.toggled.connect(func(on: bool) -> void:
+		settings.calm_flash = on
+		play_sound("check")
+	)
+	# Holding a key is hard for some hands: the wheels can open on one press and send on the next.
+	var wheels = UiKit.PenCheck.new()
+	wheels.name = "WheelToggle"
+	wheels.text = "손짓·신호 휠은 눌러서 열고 다시 눌러 보내기"
+	wheels.button_pressed = not settings.hold_wheels
+	form.add_child(wheels)
+	wheels.toggled.connect(func(on: bool) -> void:
+		settings.hold_wheels = not on
+		play_sound("check")
+	)
+	var folders = HBoxContainer.new()
+	folders.name = "Folders"
+	folders.add_theme_constant_override("separation", 18)
+	form.add_child(folders)
+	_link(folders, "스크린샷 폴더 (F12)", func(): _open_folder(SHOT_DIR)).name = "ShotFolder"
+	_link(folders, "로그 폴더", func(): _open_folder("user://logs")).name = "LogFolder"
+
+## Opens a folder under user:// in the system's file browser, making it first if need be.
+func _open_folder(path: String) -> void:
+	DirAccess.make_dir_recursive_absolute(path)
+	OS.shell_open(ProjectSettings.globalize_path(path))
+
+## The sound page: one ruler per channel on its own line, then the speakers.
+func _sound_settings() -> void:
+	_volume_line("VolumeMaster", "전체 음량", 1.0, settings.volume, func(value):
+		settings.volume = value
+		settings.apply_system()
+	)
+	_volume_line("VolumeEffects", "효과음", 1.0, settings.effects_volume, func(value):
+		settings.effects_volume = value
+		settings.apply_system()
+	)
+	_label(form, "핑, 경고, 추격, 떨어짐 같은 게임 소리", 20, MUTED)
+	_volume_line("VolumeInterface", "메뉴 소리", 1.0, settings.interface_volume, func(value):
+		settings.interface_volume = value
+		settings.apply_system()
+	)
+	_label(form, "종이 넘기는 소리, 도장, 버튼", 20, MUTED)
+	var voice = _voice()
+	if voice != null and voice.available:
+		_volume_line("VolumeVoice", "동료 목소리", 2.0, settings.voice_volume, func(value):
+			settings.voice_volume = value
+			voice.apply_settings()
+		)
+	_device_row("OutputDevice", "출력 장치", AudioServer.get_output_device_list(), settings.output_device, func(device: String) -> void:
+		settings.output_device = device
+		settings.apply_system()
+		if _voice() != null:
+			# Echo cancellation measures the new device's delay.
+			_voice().apply_settings()
+	)
 
 ## The screen page: how big the HUD is and what the aim mark looks like, with a preview.
 func _screen_settings() -> void:
+	form.add_theme_constant_override("separation", 4)
 	var rate = HBoxContainer.new()
 	rate.name = "FpsRow"
 	rate.add_theme_constant_override("separation", 2)
@@ -882,10 +1140,18 @@ func _screen_settings() -> void:
 		settings.apply_system()
 		play_sound("check")
 	)
-	_slider_row("UI 크기", 0.6, 1.4, 0.05, settings.ui_scale, func(value):
+	_ruler_line("Brightness", "밝기", 0.7, 1.4, settings.brightness, func(value):
+		settings.brightness = value
+		apply_quality()
+	)
+	_ruler_line("RenderScale", "렌더 해상도", 0.5, 1.0, settings.render_scale, func(value):
+		settings.render_scale = value
+		apply_quality()
+	)
+	_ruler_line("UiScale", "UI 크기", 0.6, 1.4, settings.ui_scale, func(value):
 		settings.ui_scale = value
 		apply_hud_scale()
-	, func(value): return "%d%%" % int(round(value * 100.0)))
+	)
 	var preview = Panel.new()
 	preview.name = "CrosshairPreview"
 	preview.custom_minimum_size = Vector2(104, 104)
@@ -930,13 +1196,14 @@ func _screen_settings() -> void:
 	for entry in Settings.CROSSHAIR_COLORS:
 		colors.append(entry[0])
 	choose.call(picks, "CrosshairColor", colors, settings.crosshair_color, func(i: int) -> void: settings.crosshair_color = i)
-	_slider_row("조준점 크기", 0.5, 2.0, 0.1, settings.crosshair_size, func(value):
+	_ruler_line("CrosshairSize", "조준점 크기", 0.5, 2.0, settings.crosshair_size, func(value):
 		settings.crosshair_size = value
 		refresh.call()
-	, func(value): return "%d%%" % int(round(value * 100.0)))
+	)
 
 ## The controls page: the mouse, then every key as a keycap. Click a key, press the new one.
 func _controls_settings() -> void:
+	form.add_theme_constant_override("separation", 4)
 	# One line for the mouse so all the keys fit on the sheet.
 	var mouse = HBoxContainer.new()
 	mouse.add_theme_constant_override("separation", 12)
@@ -982,6 +1249,7 @@ func _controls_settings() -> void:
 	# The last row has a free half: the mouse inversion sits there.
 	var invert = UiKit.PenCheck.new()
 	invert.text = "마우스 상하 반전"
+	invert.fit_text = false
 	invert.button_pressed = settings.invert_y
 	invert.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	grid.add_child(invert)
@@ -1018,10 +1286,15 @@ func _release_mouse() -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and event.keycode == KEY_META:
 		_release_mouse()
-	if gesture_wheel != null and gesture_wheel.visible and event is InputEventMouseMotion:
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F12:
 		get_viewport().set_input_as_handled()
-		gesture_wheel.steer(event.relative)
+		take_screenshot()
 		return
+	for wheel in [gesture_wheel, callout_wheel]:
+		if wheel != null and wheel.visible and event is InputEventMouseMotion:
+			get_viewport().set_input_as_handled()
+			wheel.steer(event.relative)
+			return
 	if _rebinding == &"" or not event.is_pressed() or event.is_echo():
 		return
 	var binding := 0
@@ -1050,10 +1323,11 @@ func _input(event: InputEvent) -> void:
 func _refresh_keys() -> void:
 	var move := " ".join([settings.key_name(&"forward"), settings.key_name(&"left"), settings.key_name(&"back"), settings.key_name(&"right")])
 	if key_strip != null:
-		key_strip.keys = [[move, "이동"], [settings.key_name(&"jump"), "점프"], [settings.key_name(&"interact"), "조작"], [settings.key_name(&"camera"), "시점"], [settings.key_name(&"ping"), "핑"], [settings.key_name(&"gesture"), "손짓"], ["Esc", "메뉴"]]
+		key_strip.keys = [[move, "이동"], [settings.key_name(&"jump"), "점프"], [settings.key_name(&"interact"), "조작"], [settings.key_name(&"camera"), "시점"], [settings.key_name(&"ping"), "핑"], [settings.key_name(&"gesture"), "손짓"], [settings.key_name(&"callout"), "신호"], ["Esc", "메뉴"]]
 		key_strip.queue_redraw()
 	if intercom != null:
 		intercom.talk_key = settings.key_name(&"talk")
+		intercom.talk_toggle = not settings.hold_talk
 		intercom.mute_key = settings.key_name(&"mute_mic")
 	if _marker != null:
 		_marker.get_node("Letter").text = settings.key_name(&"interact")
@@ -1085,6 +1359,17 @@ func _voice_settings() -> void:
 		stamp.font_size = 20
 		stamp.custom_minimum_size = Vector2(0, 44)
 		stamps.append(stamp)
+	var latch = UiKit.PenCheck.new()
+	latch.name = "TalkToggle"
+	latch.text = "%s 한 번 눌러 켜고 다시 눌러 끄기" % settings.key_name(&"talk")
+	latch.button_pressed = not settings.hold_talk
+	form.add_child(latch)
+	latch.toggled.connect(func(on: bool) -> void:
+		settings.hold_talk = not on
+		voice.talk_latched = false
+		_refresh_keys()
+		play_sound("check")
+	)
 	var headphones = UiKit.PenCheck.new()
 	headphones.name = "Headphones"
 	headphones.text = "헤드폰·이어폰 사용 (끄면 스피커 소리를 지움)"
@@ -1198,6 +1483,36 @@ func _device_row(row_name: String, caption: String, devices: PackedStringArray, 
 		if step < 0:
 			row.move_child(arrow, 1)
 
+## A volume on one line: caption, ruler, percentage.
+func _volume_line(row_name: String, caption: String, high: float, value: float, apply: Callable) -> void:
+	_ruler_line(row_name, caption, 0.0, high, value, apply)
+
+## A percentage setting on one line: caption, ruler, readout.
+func _ruler_line(row_name: String, caption: String, low: float, high: float, value: float, apply: Callable, describe := Callable(), step := 0.05) -> void:
+	if not describe.is_valid():
+		describe = func(next: float) -> String: return "%d%%" % int(round(next * 100.0))
+	var row = HBoxContainer.new()
+	row.name = row_name
+	row.add_theme_constant_override("separation", 12)
+	form.add_child(row)
+	_label(row, caption, 24, INK).custom_minimum_size.x = 128
+	var ruler = UiKit.RulerSlider.new()
+	ruler.min_value = low
+	ruler.max_value = high
+	ruler.step = step
+	ruler.value = value
+	ruler.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	ruler.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(ruler)
+	var readout = _label(row, describe.call(value), 24, UiKit.PEN)
+	readout.custom_minimum_size.x = 64
+	readout.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	ruler.value_changed.connect(func(next: float) -> void:
+		apply.call(next)
+		readout.text = describe.call(next)
+	)
+	ruler.drag_ended.connect(func(_changed: bool) -> void: play_sound("click"))
+
 func _slider_row(caption: String, low: float, high: float, step: float, value: float, apply: Callable, describe: Callable) -> void:
 	var head = HBoxContainer.new()
 	form.add_child(head)
@@ -1220,12 +1535,18 @@ func _slider_row(caption: String, low: float, high: float, step: float, value: f
 func apply_quality() -> void:
 	if session == null or session.office == null or not session.office.is_inside_tree():
 		return
-	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
-		return
 	var level: int = settings.quality
 	var viewport := get_viewport()
+	# Brightness and the render scale are the player's own, on every renderer.
+	viewport.scaling_3d_scale = (0.75 if level == 0 else 1.0) * settings.render_scale
+	for node in session.office.find_children("*", "WorldEnvironment", true, false):
+		var lit: Environment = node.environment
+		if lit != null:
+			lit.adjustment_enabled = lit.adjustment_enabled or not is_equal_approx(settings.brightness, 1.0)
+			lit.adjustment_brightness = settings.brightness
+	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+		return
 	viewport.msaa_3d = Viewport.MSAA_4X if level == 2 else Viewport.MSAA_DISABLED
-	viewport.scaling_3d_scale = 0.75 if level == 0 else 1.0
 	RenderingServer.directional_shadow_atlas_set_size([1024, 2048, 4096][level], true)
 	RenderingServer.directional_soft_shadow_filter_set_quality([RenderingServer.SHADOW_QUALITY_SOFT_VERY_LOW, RenderingServer.SHADOW_QUALITY_SOFT_LOW, RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM][level])
 	for node in session.office.find_children("*", "WorldEnvironment", true, false):
@@ -1247,7 +1568,8 @@ func notify(text: String) -> void:
 	play_sound("tape")
 	if text.contains("붙잡혔") or text.contains("떨어졌"):
 		_shake = maxf(_shake, 0.5)
-		_flash_wipe()
+		if not settings.calm_flash:
+			_flash_wipe()
 		_start_blend(0.5)
 
 func play_sound(cue: String) -> void:
@@ -1266,18 +1588,20 @@ func tick(delta: float) -> void:
 	if _wait_dots != null and is_instance_valid(_wait_dots):
 		_wait_dots.text = "●".repeat(1 + int(_menu_time * 3.0) % 3)
 	if vignette != null:
-		var pulse := 0.75 + 0.25 * sin(_menu_time * 7.0) if _vignette_target > 0.4 else 1.0
+		var pulse := 0.75 + 0.25 * sin(_menu_time * 7.0) if _vignette_target > 0.4 and not settings.calm_flash else 1.0
 		var material: ShaderMaterial = vignette.material
 		var now: float = material.get_shader_parameter("intensity")
-		material.set_shader_parameter("intensity", lerpf(now, _vignette_target * pulse, minf(1.0, delta * 6.0)))
+		var target := _vignette_target * (0.4 if settings.calm_flash else 1.0)
+		material.set_shader_parameter("intensity", lerpf(now, target * pulse, minf(1.0, delta * 6.0)))
 	_update_voice()
+	_update_maintenance()
 	if screen == "play" or screen == "pause":
 		_keys_left = maxf(0.0, _keys_left - delta)
 		var show_keys := _keys_left > 0.0 or Input.is_key_pressed(KEY_TAB)
 		key_strip.modulate.a = move_toward(key_strip.modulate.a, 1.0 if show_keys else 0.0, delta * 4.0)
 		_fade_guidance(delta, Input.is_key_pressed(KEY_TAB))
 		guidance.pivot_offset = Vector2(guidance.size.x / 2.0, guidance.size.y)
-		crosshair.visible = settings.crosshair != 0 and not gesture_wheel.visible and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+		crosshair.visible = settings.crosshair != 0 and not gesture_wheel.visible and not callout_wheel.visible and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
 		_link_check -= delta
 		if _link_check <= 0.0:
 			_link_check = 0.5
@@ -1485,6 +1809,13 @@ func _build_hud() -> void:
 	gesture_wheel.visible = false
 	hud.add_child(gesture_wheel)
 	gesture_wheel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	callout_wheel = UiKit.GestureWheel.new()
+	callout_wheel.name = "CalloutWheel"
+	callout_wheel.choices = UiKit.GestureWheel.CALLOUTS
+	callout_wheel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	callout_wheel.visible = false
+	hud.add_child(callout_wheel)
+	callout_wheel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	# The current hint, on a strip of paper taped to the bottom of the screen.
 	guidance = UiKit.Strip.new()
 	guidance.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1647,6 +1978,8 @@ func _hide_world_markers() -> void:
 			_bubble_left[seat] = 0.0
 		if gesture_wheel.visible:
 			gesture_wheel.close()
+		if callout_wheel.visible:
+			callout_wheel.close()
 
 func _update_world_markers(delta: float) -> void:
 	_update_pings(delta)
@@ -1672,6 +2005,7 @@ func _update_world_markers(delta: float) -> void:
 	if not remote_visible:
 		return
 	var mate: Vector3 = session.get("remote_position")
+	_nametag.text = "동료 · 자리 비움" if session.get("coworker_away") == true else "동료"
 	_nametag.position = mate + Vector3.UP * 0.17
 	_nametag.modulate = mate_color
 	_nametag.outline_modulate = Color(0.08, 0.08, 0.08, 0.9)
@@ -1736,6 +2070,28 @@ func show_ping(seat: int, at: Vector3, facing := Vector3.UP) -> void:
 	play_sound("ping")
 
 const PING_SECONDS := 5.0
+const SHOT_DIR := "user://screenshots"
+
+## Saves what is on screen now as a PNG under user://screenshots and says so on a slip. The
+## slip appears after the capture, so it is never in the picture. Returns the path, or "".
+func take_screenshot() -> String:
+	var texture := get_viewport().get_texture()
+	var image: Image = texture.get_image() if texture != null else null
+	if image == null or image.is_empty():
+		return ""
+	DirAccess.make_dir_recursive_absolute(SHOT_DIR)
+	var when := Time.get_datetime_string_from_system().replace(":", "").replace("T", "_")
+	var path := SHOT_DIR.path_join("SmallBusiness_%s.png" % when)
+	var copy := 2
+	while FileAccess.file_exists(path):
+		path = SHOT_DIR.path_join("SmallBusiness_%s_%d.png" % [when, copy])
+		copy += 1
+	if image.save_png(path) != OK:
+		photo_slip.pop("스크린샷을 저장하지 못했습니다.")
+		return ""
+	photo_slip.pop("스크린샷 저장 · 설정 > 기본에서 폴더 열기")
+	play_sound("stamp")
+	return path
 ## The in-run HUD is drawn smaller than the menus so the office stays in view.
 const HUD_SCALE := 0.74
 
@@ -1841,6 +2197,33 @@ func show_gesture(seat: int, kind: int) -> void:
 	var pop := create_tween()
 	pop.tween_property(bubble, "scale", Vector3.ONE, 0.25).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	play_sound("gesture")
+
+## A callout: a bubble over the worker who sent it, and for the coworker's callouts a slip on
+## screen as well, so it is read even when that worker is out of view.
+func show_callout(seat: int, kind: int, incoming: bool) -> void:
+	var lines: Array = UiKit.GestureWheel.CALLOUTS
+	if seat < 0 or seat > 1 or kind < 0 or kind >= lines.size():
+		return
+	var bubble: Label3D = _bubbles[seat]
+	if bubble == null:
+		bubble = _nametag.duplicate() as Label3D
+		bubble.name = "Gesture%d" % seat
+		bubble.font_size = 96
+		session.add_child(bubble)
+		_bubbles[seat] = bubble
+	bubble.text = lines[kind][0]
+	bubble.modulate = seat_color(seat)
+	bubble.outline_modulate = Color(0.08, 0.08, 0.08, 0.9)
+	_bubble_left[seat] = 2.6
+	bubble.scale = Vector3.ONE * 0.2
+	var pop := create_tween()
+	pop.tween_property(bubble, "scale", Vector3.ONE, 0.25).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	callouts_shown += 1
+	if incoming:
+		slip.pop("%dP: %s" % [seat + 1, lines[kind][0]])
+	play_sound("gesture")
+
+var callouts_shown := 0
 
 func _update_bubbles(delta: float, first_person: bool) -> void:
 	var runners: Array = session.get("runners") if session.get("runners") != null else []
@@ -2029,24 +2412,38 @@ func follow(at: Vector3, yaw: float, pitch: float, first_person: bool, delta: fl
 		if not obstruction.is_empty():
 			proposed = obstruction.position.move_toward(head, 0.03)
 	if _shake > 0.0:
-		var amount := _shake * _shake * 0.02
+		var amount: float = _shake * _shake * 0.02 * settings.shake
 		proposed += orientation * Vector3(randf_range(-amount, amount), randf_range(-amount, amount), 0.0)
 	camera.fov = settings.fov
 	camera.global_transform = _blended(Transform3D(orientation, proposed), delta)
 
-## Hold the gesture key to open the wheel; letting go makes the chosen gesture.
+## Hold the gesture or callout key to open its wheel; letting go sends what it points at.
+## Only one wheel is open at a time.
 func _update_gesture_wheel() -> void:
 	var captured := Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
-	var holding: bool = screen == "play" and captured and session.get("suppress_input") != true and Input.is_action_pressed(&"gesture")
-	if holding and not gesture_wheel.visible:
-		var own: int = int(session.get("slot")) if session.get("slot") != null else 0
-		gesture_wheel.color = seat_color(own)
-		gesture_wheel.open()
-		play_sound("paper")
-	elif not holding and gesture_wheel.visible:
-		var choice: int = gesture_wheel.close()
-		if choice >= 0 and screen == "play" and captured:
-			session.send_gesture(choice)
+	var able: bool = screen == "play" and captured and session.get("suppress_input") != true
+	for pair in [[gesture_wheel, &"gesture", callout_wheel], [callout_wheel, &"callout", gesture_wheel]]:
+		var wheel = pair[0]
+		var holding: bool = able and Input.is_action_pressed(pair[1]) and not pair[2].visible
+		if not settings.hold_wheels:
+			# Press to open, press again to send; the menu or a lost mouse closes it unsent.
+			var pressed := Input.is_action_just_pressed(pair[1])
+			holding = able and not pair[2].visible and (wheel.visible != pressed)
+			if not able and wheel.visible:
+				wheel.close()
+				continue
+		if holding and not wheel.visible:
+			var own: int = int(session.get("slot")) if session.get("slot") != null else 0
+			wheel.color = seat_color(own)
+			wheel.open()
+			play_sound("paper")
+		elif not holding and wheel.visible:
+			var choice: int = wheel.close()
+			if choice >= 0 and able:
+				if wheel == gesture_wheel:
+					session.send_gesture(choice)
+				else:
+					session.send_callout(choice)
 
 ## The hint strip says something new loudly, then gets out of the way; Tab brings it back.
 func _fade_guidance(delta: float, asked: bool) -> void:

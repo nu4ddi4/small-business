@@ -76,6 +76,8 @@ var _capture: AudioEffectCapture
 var _history: Array[PackedVector2Array] = []
 var _hang := 0.0
 var _release := 0.0
+## With press-to-toggle talking: whether the talk key has switched sending on.
+var talk_latched := false
 var _sequence := 0
 var _last_received := -1
 var _received_usec := 0
@@ -186,6 +188,7 @@ func leave() -> void:
 		return
 	joined = false
 	talking = false
+	talk_latched = false
 	remote_talking = false
 	remote_level = 0.0
 	_player.stop()
@@ -309,7 +312,8 @@ func _capture_microphone(delta: float) -> void:
 		var wants := false
 		match mode():
 			Mode.PUSH:
-				if Input.is_action_pressed("talk"):
+				var held: bool = Input.is_action_pressed("talk") if settings.hold_talk else talk_latched
+				if held:
 					_release = RELEASE_SECONDS
 				else:
 					_release -= CHUNK_MS / 1000.0
@@ -419,7 +423,9 @@ func place(at: Vector3) -> void:
 		_player.global_position = at
 
 func _unhandled_input(event: InputEvent) -> void:
-	if joined and event.is_action_pressed("mute_mic"):
+	if joined and event.is_action_pressed("talk") and not event.is_echo() and not settings.hold_talk and mode() == Mode.PUSH:
+		talk_latched = not talk_latched
+	elif joined and event.is_action_pressed("mute_mic"):
 		set_mic_muted(not mic_muted)
 	elif joined and event.is_action_pressed("mute_mate"):
 		coworker_muted = not coworker_muted

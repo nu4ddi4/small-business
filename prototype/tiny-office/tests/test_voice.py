@@ -18,7 +18,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 def launch(stack, command, log):
     home = log.parent / log.stem
     home.mkdir()
-    env = dict(os.environ, XDG_DATA_HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+    env = dict(os.environ, XDG_DATA_HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home), APPDATA=str(home))
     with log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, env=env)
     stack.callback(stop, process)

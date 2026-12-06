@@ -31,15 +31,25 @@ func run() -> void:
 			if not game.update_offer.is_empty():
 				_fail("An unauthenticated client got an update offer")
 				return
+		"newer":
+			# A build ahead of the server is told the server has not caught up yet.
+			if not await _until(func(): return game.view.screen == "connect" and _form_says("서버가 아직"), "the newer-build refusal"):
+				return
+			if game.multiplayer.multiplayer_peer != null:
+				_fail("A newer build stayed connected")
+				return
 		"download", "bad-package", "required", "skip":
 			if not await _until(func(): return game.view.screen == "update", "update offer"):
 				return
-			if game.update_required != (role == "required"):
-				_fail("Wrong mandatory-update state")
+			# Every other build must update: on one protocol the builds can still differ.
+			if not game.update_required:
+				_fail("An update for another build was offered as optional")
 				return
 			if role == "skip":
 				game.skip_update()
-				if not await _until(func(): return game.view.screen == "lobby", "skip and join"):
+				await create_timer(1.0).timeout
+				if game.view.screen != "update" or game.playing:
+					_fail("An older build skipped the required update")
 					return
 			else:
 				game.download_update()
@@ -74,6 +84,12 @@ func _legacy_auth(id: int, data: PackedByteArray) -> void:
 		game.leave_room.call_deferred()
 	else:
 		_fail("Server did not send an explicit compatibility response")
+
+func _form_says(part: String) -> bool:
+	for node in game.view.form.find_children("*", "Label", true, false):
+		if node.text.contains(part):
+			return true
+	return false
 
 func _until(predicate: Callable, label: String) -> bool:
 	var deadline := Time.get_ticks_msec() + 8500

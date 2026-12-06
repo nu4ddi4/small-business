@@ -17,7 +17,9 @@ PROJECT = Path(__file__).resolve().parents[1]
 def launch(stack, command, log):
     home = log.parent / log.stem
     home.mkdir()
-    env = dict(os.environ, XDG_DATA_HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+    # Each client keeps user:// in its own folder: XDG on Linux, APPDATA on Windows.
+    env = dict(os.environ, XDG_DATA_HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home),
+               APPDATA=str(home))
     with log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, env=env)
     stack.callback(stop, process)
@@ -37,7 +39,7 @@ def stop(process):
 def wait_for(process, log, marker):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
-        if marker in log.read_text():
+        if marker in log.read_text(encoding="utf-8", errors="replace"):
             return
         if process.poll() is not None:
             break
@@ -77,7 +79,7 @@ def scenario(godot, root, role, transport):
         primary = launch(stack, client + [role, address], primary_log)
         if role == "primary":
             wait_for(primary, primary_log, "EXPEDITION_TEST checkpoint")
-            found = re.search(r"ROOM_CODE=([A-Z0-9]{6})", primary_log.read_text())
+            found = re.search(r"ROOM_CODE=([A-Z0-9]{6})", primary_log.read_text(encoding="utf-8", errors="replace"))
             if not found:
                 raise RuntimeError("The primary did not print its room code")
             partner = launch(stack, client + ["partner", address, found.group(1)], partner_log)
@@ -87,10 +89,10 @@ def scenario(godot, root, role, transport):
         if primary.wait(timeout=100) != 0:
             raise RuntimeError("Primary client failed")
         saved_connection(root, "primary", saved_port, key)
-        logs = [path.read_text() for path in root.glob("*.log")]
+        logs = [path.read_text(encoding="utf-8", errors="replace") for path in root.glob("*.log")]
         if any("ERROR:" in log for log in logs):
             raise RuntimeError("Godot reported an error")
-        print(primary_log.read_text().strip())
+        print(primary_log.read_text(encoding="utf-8", errors="replace").strip())
 
 
 def main():
@@ -104,7 +106,7 @@ def main():
                 scenario(args.godot, root, role, transport)
             except BaseException:
                 for log in root.glob("*.log"):
-                    print(f"--- {log.name} ---\n{log.read_text()}")
+                    print(f"--- {log.name} ---\n{log.read_text(encoding='utf-8', errors='replace')}")
                 raise
 
 

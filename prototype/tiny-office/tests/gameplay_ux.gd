@@ -104,16 +104,43 @@ func _test() -> void:
 	_check(view.current_help.text.contains("초록 발판"), "quiet path keeps its own guidance during a metal chase")
 	view.show_pause(true)
 	_check(view.overlay.visible and not view.hud.visible, "pause hides the HUD")
+	_check(view._pause_note.text.contains("계속 진행"), "a shared run says it goes on while paused")
+	game.pause_down(game.expedition_id, true)
+	_check(game.run_paused and view._pause_note.text.contains("멈췄"), "a held run says it stopped")
+	game.pause_down(game.expedition_id, false)
 	view.show_pause(false)
 	_check(not view.overlay.visible and view.hud.visible, "closing pause restores gameplay")
+	# The coworker's away badge and the maintenance countdown.
+	game.away_down(true)
+	_check(view._nametag.text.contains("자리 비움"), "an away coworker's badge says so")
+	game.maintenance_down(125)
+	game._process(0.016)
+	_check(view.maintenance_note.visible and view._maintenance_text.text == "서버 점검까지 2:05", "maintenance countdown shows during a run")
+	game.maintenance_down(0)
+	game._process(0.016)
+	_check(not view.maintenance_note.visible, "a cancelled maintenance hides the countdown")
+	# Brightness and render scale reach the environment and the viewport.
+	view.settings.brightness = 1.2
+	view.settings.render_scale = 0.5
+	view.apply_quality()
+	var lit: Environment = game.office.find_children("*", "WorldEnvironment", true, false)[0].environment
+	_check(is_equal_approx(lit.adjustment_brightness, 1.2) and lit.adjustment_enabled, "brightness reaches the environment")
+	var base := 0.75 if view.settings.quality == 0 else 1.0
+	_check(is_equal_approx(view.get_viewport().scaling_3d_scale, base * 0.5), "render scale reaches the viewport")
+	view.settings.brightness = 1.0
+	view.settings.render_scale = 1.0
+	view.apply_quality()
 
 	game.show_result(1, 12, 1, 0, 2, false)
 	_check(view.screen == "result" and not view.hud.visible, "completion opens the result screen")
 	_check(view.audio.counts.get("finish") == 1, "result plays a cue")
 	_check(view.form.get_children().any(func(child): return child is Label and child.text.contains("00:12")), "result shows elapsed time")
 	game.show_result(1, 12, 1, 1, 2, true)
-	_check(view.replay_status.text == "다시 탐험 1/2" and view.replay_button.disabled, "ready worker sees the replay count and waits")
+	_check(view.replay_status.text.begins_with("다시 탐험 1/2") and view.replay_button.disabled, "ready worker sees the replay count and waits")
 	_check(view.audio.counts.get("finish") == 1, "ready updates keep the current result screen")
+	_check(view.replay_status.text == "다시 탐험 1/2 · 동료 자리 비움", "the result sheet says the coworker is away")
+	game.away_down(false)
+	_check(view.replay_status.text == "다시 탐험 1/2", "the away note goes when the coworker is back")
 	game.queue_free()
 	await process_frame
 	if errors == 0:

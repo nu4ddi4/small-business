@@ -12,6 +12,8 @@ enum Phase { LOBBY, PLAYING, RESULT }
 
 ## The code players type to join, without the display hyphen.
 var code := ""
+## A public room can be found by quick join; rooms made with "방 만들기" are invite-only.
+var public := false
 ## The session node: every RPC still goes through it, addressed to this room's peers.
 var session: Node
 var office: Node3D
@@ -30,6 +32,10 @@ var server_frame := 0
 var incoming: Array = [{}, {}]
 var input_age := [0.0, 0.0]
 var longest_step_usec := 0
+## A player alone in a run may pause it from the menu: the clock, the chase and every body stop.
+var paused := false
+## Peers who are away from the keyboard, told to the coworker.
+var away: Dictionary = {}
 
 func _init() -> void:
 	# A world of its own keeps this room's bodies, rays and floors apart from every other room.
@@ -65,6 +71,14 @@ func add_peer(id: int, seat: int, ticket: String) -> void:
 	peer_ids.append(id)
 	peer_tickets[id] = ticket
 	seats[seat] = id
+	_send_hosts()
+	# Someone came in: a run held for a lone player goes on, and the newcomer hears who is away.
+	if paused:
+		paused = false
+		_send_paused()
+	for other in away:
+		if other != id:
+			session.away_down.rpc_id(id, true)
 	if phase == Phase.PLAYING:
 		# Both new and returning workers enter at the last unlocked checkpoint.
 		runners[seat].step_id = 0
@@ -79,6 +93,11 @@ func add_peer(id: int, seat: int, ticket: String) -> void:
 func remove_peer(id: int, reserve_until: int) -> void:
 	peer_ids.erase(id)
 	replay_ready.erase(id)
+	paused = false
+	if away.has(id):
+		away.erase(id)
+		for peer in peer_ids:
+			session.away_down.rpc_id(peer, false)
 	var seat := seats.find(id)
 	var ticket: String = peer_tickets.get(id, "")
 	peer_tickets.erase(id)
@@ -89,8 +108,40 @@ func remove_peer(id: int, reserve_until: int) -> void:
 		if run != null:
 			run.release_clip(seat)
 	if not peer_ids.is_empty():
+		_send_hosts()
 		# Whoever is left may already be ready: then the run starts for them.
 		_update_replay()
+
+## Pausing only holds while one player is in the run; going on is always allowed.
+func set_paused(sender: int, generation: int, on: bool) -> void:
+	if playing_seat(sender, generation) < 0:
+		return
+	var hold := on and peer_ids.size() == 1
+	if hold != paused:
+		paused = hold
+		_send_paused()
+
+func _send_paused() -> void:
+	if phase != Phase.PLAYING:
+		return
+	for peer in peer_ids:
+		session.pause_down.rpc_id(peer, expedition_id, paused)
+
+func set_away(sender: int, on: bool) -> void:
+	if away.has(sender) == on:
+		return
+	if on:
+		away[sender] = true
+	else:
+		away.erase(sender)
+	for peer in peer_ids:
+		if peer != sender:
+			session.away_down.rpc_id(peer, on)
+
+## The player who has been in the room longest is its host.
+func _send_hosts() -> void:
+	for peer in peer_ids:
+		session.room_host.rpc_id(peer, peer == peer_ids[0])
 
 func send_status_to(id: int) -> void:
 	match phase:
@@ -132,6 +183,7 @@ func _start_expedition() -> void:
 	elapsed = 0.0
 	server_frame = 0
 	longest_step_usec = 0
+	paused = false
 	phase = Phase.PLAYING
 	seats = assign_seats()
 	incoming = [{}, {}]
@@ -230,7 +282,7 @@ func _return_to_checkpoint(seat: int) -> void:
 
 ## One server tick of this room's run: inputs, movement, the run's rules, then state out.
 func step(delta: float) -> void:
-	if phase != Phase.PLAYING or peer_ids.is_empty():
+	if phase != Phase.PLAYING or peer_ids.is_empty() or paused:
 		return
 	var started_usec = Time.get_ticks_usec()
 	elapsed += delta
@@ -282,6 +334,7 @@ func step(delta: float) -> void:
 
 func _finish_expedition() -> void:
 	phase = Phase.RESULT
+	paused = false
 	print("TINY_OFFICE_EXPEDITION seconds=%d retries=%d" % [int(elapsed), run.progress.retries])
 	for peer in peer_ids:
 		send_status_to(peer)
