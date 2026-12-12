@@ -31,6 +31,7 @@ func _run() -> void:
 	await _coyote_and_buffer()
 	_seats()
 	_room_admission()
+	_server_operations()
 	print("GAMEPLAY_CHECK checks=%d failures=%d" % [checks, failures])
 	quit(1 if failures > 0 else 0)
 
@@ -270,3 +271,52 @@ func _room_admission() -> void:
 	_check(not server._take_admission_budget(false, now + 2000), "room join budget caps a burst")
 	_check(server._take_admission_budget(false, now + 2200), "join budget refills over time")
 	server.free()
+
+func _server_operations() -> void:
+	for value in ["2027-02-29 00:00", "2028-04-31 12:00", "2028-02-01 -1:00",
+			"2028-01-01 01:-1", "2028-01-01 12:00 +14:01", "2028-01-01 12:00 +01:60"]:
+		_check(Session.parse_maintenance(value) == -1, "reject invalid schedule " + value)
+	var leap := Session.parse_maintenance("2028-02-29 12:00 +09:00")
+	_check(leap > 0 and leap == Session.parse_maintenance("2028-02-29 03:00 UTC"), "leap day and UTC offset")
+	var server := Session.new()
+	server.config_path = "user://operations-test.cfg"
+	var cfg := ConfigFile.new()
+	cfg.set_value("server", "notice", "new")
+	cfg.set_value("server", "maintenance", "invalid")
+	server.notice = "old"
+	server.maintenance_at = int(Time.get_unix_time_from_system()) + 120
+	cfg.save(server.config_path)
+	server._reload_config()
+	_check(server.config_failed and server.notice == "old" and server._maintenance_near() and not server._maintenance_due(), "invalid reload keeps entire schedule and notice")
+	cfg.set_value("server", "maintenance", "")
+	cfg.save(server.config_path)
+	server._reload_config()
+	_check(not server.config_failed and server.notice == "new" and not server._maintenance_near(), "same-second retry accepts corrected settings")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(server.config_path))
+	server._reload_config()
+	_check(server.config_failed and server.notice == "new", "missing file keeps last settings")
+	server.maintenance_at = int(Time.get_unix_time_from_system())
+	_check(server._maintenance_due(), "admission closes before the next physics tick")
+	server.maintenance_started = true
+	server.maintenance_at = 0
+	_check(server._maintenance_due(), "admission stays closed through shutdown")
+	server.free()
+	var room := Room.new()
+	room.session = Session.new()
+	room.phase = Room.Phase.PLAYING
+	room.peer_ids.append(42)
+	room.seats[0] = 42
+	room.peer_tickets[42] = "test-ticket"
+	room.run = Run.new()
+	root.add_child(room)
+	room._spawn_runners()
+	room.incoming[0][12] = [Vector2.RIGHT, 1]
+	room.runners[0].jump_buffer = 0.1
+	room.runners[0].direction = Vector2.RIGHT
+	room.resume_left = 2.0
+	room.remove_peer(42, 5000)
+	_check(room.incoming[0].is_empty() and room.runners[0].direction == Vector2.ZERO and room.runners[0].jump_buffer == 0.0, "departure clears movement and buffered jump")
+	_check(room.resume_left == 0.0 and room.reservations["test-ticket"].seat == 0, "departure clears countdown and reserves original seat")
+	_check(room.session.counters.departures == 1, "departure counted once")
+	room.session.free()
+	room.free()

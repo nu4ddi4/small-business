@@ -84,18 +84,24 @@ def scenario(godot, root, transport):
         for name, log in logs.items():
             if "ERROR:" in log:
                 raise RuntimeError(f"Godot reported an error in {transport} {name}:\n{log}")
-        if "voice" in logs["server.log"].lower():
+        if any("voice" in line.lower() for line in logs["server.log"].splitlines()
+               if not line.startswith("TINY_OFFICE_STATS ")):
             raise RuntimeError("The server touched the voice codec:\n" + logs["server.log"])
+        print(next(line for line in logs["listener.log"].splitlines() if "first_speech_ms=" in line))
         print(f"{transport}: " + next(line for line in logs["listener.log"].splitlines() if "VOICE_TEST passed" in line))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot", default="godot")
+    parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
-    for transport in ("enet", "websocket"):
-        with tempfile.TemporaryDirectory(prefix=f"voice-{transport}-") as temp:
-            scenario(args.godot, Path(temp), transport)
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    for _ in range(args.repeat):
+        for transport in ("enet", "websocket"):
+            with tempfile.TemporaryDirectory(prefix=f"voice-{transport}-") as temp:
+                scenario(args.godot, Path(temp), transport)
     print("VOICE_TEST passed")
     return 0
 

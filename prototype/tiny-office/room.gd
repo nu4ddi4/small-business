@@ -110,11 +110,12 @@ func remove_peer(id: int, reserve_until: int) -> void:
 	peer_ids.erase(id)
 	resync_times.erase(id)
 	resume_left = 0.0
+	paused = false
 	if phase == Phase.PLAYING:
+		session.counters.departures += 1
 		record_eligible = false
 		_send_paused()
 	replay_ready.erase(id)
-	paused = false
 	if away.has(id):
 		away.erase(id)
 		for peer in peer_ids:
@@ -127,6 +128,10 @@ func remove_peer(id: int, reserve_until: int) -> void:
 		if reserve_until > 0 and not ticket.is_empty():
 			reservations[ticket] = {"seat": seat, "expires": reserve_until}
 		if run != null:
+			incoming[seat].clear()
+			input_age[seat] = 0.0
+			runners[seat].direction = Vector2.ZERO
+			runners[seat].jump_buffer = 0.0
 			run.leave_path(seat)
 			run.set_team(false)
 			Run.apply_layout(office, run.progress)
@@ -201,6 +206,7 @@ func _update_replay() -> void:
 			send_status_to(peer)
 
 func _start_expedition() -> void:
+	session.counters.started += 1
 	expedition_id += 1
 	replay_ready.clear()
 	elapsed = 0.0
@@ -276,7 +282,7 @@ func interact(sender: int, generation: int) -> void:
 
 func resync(sender: int, generation: int, sequence: int, jumps: int) -> void:
 	var seat := playing_seat(sender, generation)
-	if seat < 0 or sequence < runners[seat].step_id or sequence > 2147483647 or jumps < 0 or jumps > sequence:
+	if paused or resume_left > 0.0 or seat < 0 or sequence < runners[seat].step_id or sequence > 2147483647 or jumps < runners[seat].jumps or jumps > sequence:
 		return
 	var now := Time.get_ticks_msec()
 	if now - int(resync_times.get(sender, -1000)) < 500:
@@ -384,6 +390,7 @@ func step(delta: float) -> void:
 	longest_step_usec = maxi(longest_step_usec, Time.get_ticks_usec() - started_usec)
 
 func _finish_expedition() -> void:
+	session.counters.finished += 1
 	phase = Phase.RESULT
 	finishers = peer_ids.duplicate()
 	paused = false
