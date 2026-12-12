@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -62,7 +63,7 @@ def main():
         config.write_text(f'[server]\nbind_address="127.0.0.1"\nport={port}\nroom_key=""\nmax_rooms=8\nnotice="오늘 밤 11시 점검"\n', encoding="utf-8")
         base = [args.godot, "--headless", "--path", str(PROJECT), "--max-fps", "60"]
         server_log = root / "server.log"
-        server = launch(stack, base + ["--", "--server", "--config", str(config)], server_log)
+        server = launch(stack, base + ["--verbose", "--", "--server", "--config", str(config)], server_log)
         wait_for(server, server_log, r"TINY_OFFICE_READY .*open=true")
         client = base + ["--script", "res://tests/rooms_client.gd", "--", str(port)]
         logs = {name: root / f"{name}.log" for name in ("host", "solo", "guest", "stranger", "quick_a", "quick_b")}
@@ -106,10 +107,15 @@ def main():
         logs["watch"] = root / "watch.log"
         watch = launch(stack, client + ["watch"], logs["watch"])
         wait_for(watch, logs["watch"], r"ROOMS_TEST watch ready")
-        time.sleep(1.1)
+        original = config.read_text(encoding="utf-8")
+        config.write_text(original + 'maintenance="2027-02-29 22:00"\n', encoding="utf-8")
+        wait_for(server, server_log, "TINY_OFFICE_CONFIG_ERROR")
+        modified = config.stat().st_mtime_ns
         stop_at = datetime.now(timezone.utc) + timedelta(seconds=14)
-        config.write_text(config.read_text(encoding="utf-8").replace("오늘 밤 11시 점검", "곧 점검합니다")
+        config.write_text(original.replace("오늘 밤 11시 점검", "곧 점검합니다")
                           + f'maintenance="{stop_at:%Y-%m-%d %H:%M:%S} +00:00"\n', encoding="utf-8")
+        os.utime(config, ns=(modified, modified))
+        wait_for(server, server_log, "TINY_OFFICE_CONFIG_RECOVERED")
         wait_for(watch, logs["watch"], r"ROOMS_TEST watch countdown")
         logs["late"] = root / "late.log"
         late = launch(stack, client + ["late"], logs["late"])
@@ -122,6 +128,15 @@ def main():
         for name, text in texts.items():
             if "ERROR:" in text:
                 raise RuntimeError(f"Godot reported an error in {name}:\n{text}")
+        if "ObjectDB instances" in texts["server.log"]:
+            leaked = [line for line in texts["server.log"].splitlines() if "Leaked instance" in line]
+            raise RuntimeError("Server leaked objects on shutdown: " + "\n".join(leaked[:20]))
+        reports = [json.loads(line.split(" ", 1)[1]) for line in texts["server.log"].splitlines()
+                   if line.startswith("TINY_OFFICE_STATS ")]
+        if not reports or reports[-1]["shutdown"] != 1 or not sum(r["config_errors"] for r in reports):
+            raise RuntimeError("Missing configuration failure or shutdown counters")
+        if sum(r["rejoined"] for r in reports) < 1:
+            raise RuntimeError("Missing successful rejoin")
         for marker in ("TINY_OFFICE_NOTICE ", "TINY_OFFICE_MAINTENANCE_PLANNED ", "TINY_OFFICE_MAINTENANCE rooms="):
             if marker not in texts["server.log"]:
                 raise RuntimeError(f"Missing {marker} in the server log:\n" + texts["server.log"])

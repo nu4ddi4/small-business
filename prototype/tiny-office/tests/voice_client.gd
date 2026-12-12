@@ -107,8 +107,15 @@ func _listen() -> void:
 		last_heard[0] = Time.get_ticks_msec()
 	)
 	print("VOICE_TEST listener ready ROOM_CODE=%s" % game.room_code)
-	_ready_with_coworker()
-	if not await _until(func(): return flood[0] > 0, "the talker's voice and flood"):
+	# Separate client startup, first packet and relay timeouts under build load.
+	if not await _until(func(): return game.view._lobby_state[0] == 2, "talker admission"):
+		return
+	game.request_expedition.rpc_id(1, game.expedition_id)
+	var joined_at := Time.get_ticks_msec()
+	if not await _until(func(): return not speech.is_empty(), "first speech packet"):
+		return
+	print("VOICE_TEST first_speech_ms=", Time.get_ticks_msec() - joined_at)
+	if not await _until(func(): return flood[0] > 0, "rate-limit burst after speech"):
 		return
 	# The flood is over once nothing has arrived for a while.
 	while Time.get_ticks_msec() - last_heard[0] < 1500:
@@ -139,12 +146,6 @@ func _listen() -> void:
 		return
 	print("VOICE_TEST passed listener speech=%d flood_passed=%d pings=%d gestures=%d" % [speech.size(), flood[0], pings, gestures])
 	_finish()
-
-## The listener presses ready once the talker is in; the run starts when the talker does too.
-func _ready_with_coworker() -> void:
-	while game.view._lobby_state[0] < 2:
-		await process_frame
-	game.request_expedition.rpc_id(1, game.expedition_id)
 
 func _finish() -> void:
 	game.leave_room()

@@ -86,8 +86,16 @@ var max_rooms := DEFAULT_MAX_ROOMS
 var notice := ""
 ## server.cfg as last read, and the planned maintenance stop as a Unix time (0: none).
 var config_path := ""
-var config_modified := 0
-var _config_wait := CONFIG_CHECK
+var config_failed := false
+var closing_deadlines := {}
+var counters := {
+	"disconnects": 0, "rejoined": 0, "rejoin_failed": 0, "rejoin_wait": 0,
+	"started": 0, "finished": 0, "departures": 0, "voice_sent": 0, "voice_limited": 0,
+	"config_errors": 0, "planned": 0, "cancelled": 0, "shutdown": 0,
+}
+var tick_samples := PackedInt64Array()
+var report_since := Time.get_ticks_msec()
+var next_config_ms := 0
 var maintenance_at := 0
 var maintenance_started := false
 var longest_step_usec := 0
@@ -254,8 +262,9 @@ func _open_server() -> void:
 		return
 	# A time already gone by is the stop that just happened: the restarted server ignores it.
 	maintenance_at = planned if planned > int(Time.get_unix_time_from_system()) else 0
+	counters.planned = int(maintenance_at > 0)
 	config_path = path
-	config_modified = FileAccess.get_modified_time(path)
+	next_config_ms = Time.get_ticks_msec() + int(CONFIG_CHECK * 1000)
 	var transport := str(config.get_value("server", "transport", "enet"))
 	var port = int(config.get_value("server", "port", DEFAULT_PORT))
 	var bind_address = str(config.get_value("server", "bind_address", "*"))
@@ -304,7 +313,10 @@ func _open_server() -> void:
 ## "2026-12-05 23:00 +09:00" as a Unix time. Without an offset the server's own time zone is
 ## meant. 0 for an empty value, -1 for anything else.
 static func parse_maintenance(text: String) -> int:
-	var parts := text.strip_edges().replace("T", " ").split(" ", false)
+	var value_text := text.strip_edges()
+	if value_text.length() > 10 and value_text.substr(10, 1) == "T":
+		value_text = value_text.left(10) + " " + value_text.substr(11)
+	var parts := value_text.split(" ", false)
 	if parts.is_empty():
 		return 0
 	if parts.size() < 2 or parts.size() > 3:
@@ -314,10 +326,14 @@ static func parse_maintenance(text: String) -> int:
 	if day.size() != 3 or clock.size() < 2 or clock.size() > 3:
 		return -1
 	for value in Array(day) + Array(clock):
-		if not value.is_valid_int():
+		if value.length() > 4 or not value.is_valid_int() or value.begins_with("-") or value.begins_with("+"):
 			return -1
 	var when := {"year": int(day[0]), "month": int(day[1]), "day": int(day[2]), "hour": int(clock[0]), "minute": int(clock[1]), "second": int(clock[2]) if clock.size() == 3 else 0}
-	if when.year < 2000 or when.month < 1 or when.month > 12 or when.day < 1 or when.day > 31 or when.hour > 23 or when.minute > 59 or when.second > 59:
+	if when.year < 2000 or when.year > 9999 or when.month < 1 or when.month > 12:
+		return -1
+	var leap: bool = when.year % 4 == 0 and (when.year % 100 != 0 or when.year % 400 == 0)
+	var days := [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+	if when.day < 1 or when.day > days[when.month - 1] or when.hour > 23 or when.minute > 59 or when.second > 59:
 		return -1
 	var offset_minutes: int = Time.get_time_zone_from_system().bias
 	if parts.size() == 3:
@@ -326,7 +342,12 @@ static func parse_maintenance(text: String) -> int:
 			offset_minutes = 0
 		else:
 			var hours := zone.substr(1).split(":")
-			if not zone[0] in "+-" or hours.size() != 2 or not hours[0].is_valid_int() or not hours[1].is_valid_int():
+			if not zone[0] in "+-" or hours.size() != 2:
+				return -1
+			for field in hours:
+				if field.length() != 2 or not field.is_valid_int() or int(field) < 0 or field[0] in "+-":
+					return -1
+			if int(hours[1]) > 59 or int(hours[0]) * 60 + int(hours[1]) > 840:
 				return -1
 			offset_minutes = (int(hours[0]) * 60 + int(hours[1])) * (-1 if zone[0] == "-" else 1)
 	return Time.get_unix_time_from_datetime_dict(when) - offset_minutes * 60
@@ -336,28 +357,34 @@ func _maintenance_seconds() -> int:
 
 ## Picks up a changed notice or maintenance time from server.cfg while the server runs.
 func _reload_config() -> void:
-	var modified := FileAccess.get_modified_time(config_path)
-	if modified == config_modified:
-		return
-	config_modified = modified
+	# Read a fresh snapshot even after a failed read or a same-second replacement.
 	var config := ConfigFile.new()
-	if config.load(config_path) != OK:
-		printerr("TINY_OFFICE_SERVER: Cannot read %s again; keeping the notice and maintenance time." % config_path)
+	var valid := config.load(config_path) == OK and config.has_section("server")
+	var next_notice = config.get_value("server", "notice", "")
+	var schedule = config.get_value("server", "maintenance", "")
+	var planned := parse_maintenance(schedule) if schedule is String else -1
+	if not valid or not next_notice is String or planned < 0:
+		counters.config_errors += 1
+		if not config_failed:
+			printerr("TINY_OFFICE_CONFIG_ERROR keeping previous settings")
+		config_failed = true
 		return
-	var next_notice := clean_notice(str(config.get_value("server", "notice", "")))
+	if config_failed:
+		print("TINY_OFFICE_CONFIG_RECOVERED")
+	config_failed = false
+	next_notice = clean_notice(next_notice)
+	if _maintenance_due():
+		return
+	if planned > 0 and planned <= int(Time.get_unix_time_from_system()):
+		planned = 0
 	if next_notice != notice:
 		notice = next_notice
 		for peer in peer_rooms:
 			server_notice_down.rpc_id(peer, notice)
 		print("TINY_OFFICE_NOTICE length=%d" % notice.length())
-	var planned := parse_maintenance(str(config.get_value("server", "maintenance", "")))
-	if planned < 0:
-		printerr("TINY_OFFICE_SERVER: server.maintenance is not \"YYYY-MM-DD HH:MM +09:00\"; keeping the previous value.")
-		return
-	if planned > 0 and planned <= int(Time.get_unix_time_from_system()):
-		planned = 0
 	if planned != maintenance_at and not maintenance_started:
 		maintenance_at = planned
+		counters["planned" if planned else "cancelled"] += 1
 		for peer in peer_rooms:
 			maintenance_down.rpc_id(peer, _maintenance_seconds() if maintenance_at > 0 else 0)
 		if maintenance_at > 0:
@@ -366,10 +393,21 @@ func _reload_config() -> void:
 			print("TINY_OFFICE_MAINTENANCE_CANCELLED")
 
 ## At the maintenance time every player is told why and the server exits on its own.
+func _maintenance_due() -> bool:
+	return maintenance_started or (maintenance_at > 0 and _maintenance_seconds() == 0)
+
+func _refuse_maintenance(peer: int) -> void:
+	admission_deadlines.erase(peer)
+	room_refused.rpc_id(peer, "서버 점검을 시작했습니다. 점검이 끝나면 다시 접속해 주세요.")
+
 func _start_maintenance() -> void:
 	maintenance_started = true
+	counters.shutdown += 1
 	for peer in peer_rooms:
-		room_refused.rpc_id(peer, "서버 점검을 시작했습니다. 점검이 끝나면 다시 접속해 주세요.")
+		_refuse_maintenance(peer)
+	for peer in admission_deadlines.keys():
+		_refuse_maintenance(peer)
+	_report_stats(Time.get_ticks_msec())
 	print("TINY_OFFICE_MAINTENANCE rooms=%d" % rooms.size())
 	get_tree().create_timer(MAINTENANCE_GRACE).timeout.connect(func() -> void: get_tree().quit(0))
 
@@ -561,6 +599,9 @@ func _client_auth_failed() -> void:
 func _peer_joined(id: int) -> void:
 	if not server_mode:
 		return
+	if _maintenance_due():
+		_refuse_maintenance(id)
+		return
 	admission_deadlines[id] = Time.get_ticks_msec() + ADMISSION_TIMEOUT_MS
 	print("TINY_OFFICE_JOIN players=%d" % multiplayer.get_peers().size())
 
@@ -569,6 +610,8 @@ func _peer_left(id: int) -> void:
 		return
 	auth_nonces.erase(id)
 	admission_deadlines.erase(id)
+	counters.disconnects += 1
+	closing_deadlines.erase(id)
 	voice_allowance.erase(id)
 	code_misses.erase(id)
 	signal_times.erase("ping%d" % id)
@@ -586,17 +629,23 @@ func enter_room(code, ticket) -> void:
 	var sender := multiplayer.get_remote_sender_id()
 	if not admission_deadlines.has(sender):
 		return
+	if _maintenance_due():
+		_refuse_maintenance(sender)
+		return
 	var now := Time.get_ticks_msec()
 	var room = rooms.get(clean_code(code))
 	if not ticket.is_empty():
 		if room != null and ticket.length() == TICKET_BYTES * 2:
 			room.expire_reservations(now)
 			if room.reservations.has(ticket):
+				counters.rejoined += 1
 				_admit(sender, room, room.reservations[ticket].seat, ticket)
 				return
 			if ticket in room.peer_tickets.values():
+				counters.rejoin_wait += 1
 				room_refused.rpc_id(sender, "이전 연결이 끝나기를 기다리는 중입니다.", true)
 				return
+		counters.rejoin_failed += 1
 		room_refused.rpc_id(sender, "예약된 자리를 찾을 수 없습니다. 방 코드로 다시 참가해 주세요.")
 		return
 
@@ -632,6 +681,9 @@ func quick_join() -> void:
 		return
 	var sender := multiplayer.get_remote_sender_id()
 	if not admission_deadlines.has(sender):
+		return
+	if _maintenance_due():
+		_refuse_maintenance(sender)
 		return
 	var now := Time.get_ticks_msec()
 	var room = null
@@ -914,8 +966,9 @@ func kick_coworker() -> void:
 		return
 	var target: int = room.peer_ids[1]
 	room_refused.rpc_id(target, "방장이 방에서 내보냈습니다.")
-	rooms.erase(room.code)
+	var old_code: String = room.code
 	room.code = _new_code()
+	rooms.erase(old_code)
 	room.public = false
 	rooms[room.code] = room
 	room_renamed.rpc_id(sender, room.code, false)
@@ -923,7 +976,7 @@ func kick_coworker() -> void:
 	room.remove_peer(target, 0)
 	# The client hangs up itself once it has read why. A link dropped from here would be taken
 	# for a lost connection, and the reason with it; a client that stays is let go in a moment.
-	admission_deadlines[target] = Time.get_ticks_msec() + ADMISSION_TIMEOUT_MS
+	closing_deadlines[target] = Time.get_ticks_msec() + ADMISSION_TIMEOUT_MS
 	print("TINY_OFFICE_KICK rooms=%d" % rooms.size())
 
 @rpc("authority", "call_remote", "reliable")
@@ -1161,6 +1214,17 @@ func dismiss_update() -> void:
 
 func _exit_tree() -> void:
 	_clear_download()
+	if server_mode and multiplayer.multiplayer_peer != null:
+		multiplayer.multiplayer_peer.close()
+		multiplayer.multiplayer_peer = null
+		rooms.clear()
+		peer_rooms.clear()
+		auth_nonces.clear()
+		admission_deadlines.clear()
+		closing_deadlines.clear()
+		voice_allowance.clear()
+		code_misses.clear()
+		signal_times.clear()
 
 @rpc("any_peer", "call_remote", "reliable")
 func request_expedition(generation: int) -> void:
@@ -1400,10 +1464,14 @@ func voice_up(packet) -> void:
 		return
 	var sender := multiplayer.get_remote_sender_id()
 	var room = peer_rooms.get(sender)
-	if room == null or packet.size() < 3 or packet.size() > VOICE_MAX_BYTES or not _voice_allowed(sender):
+	if room == null or packet.size() < 3 or packet.size() > VOICE_MAX_BYTES:
+		return
+	if not _voice_allowed(sender):
+		counters.voice_limited += 1
 		return
 	for peer in room.peer_ids:
 		if peer != sender:
+			counters.voice_sent += 1
 			voice_down.rpc_id(peer, packet)
 
 func _voice_allowed(sender: int) -> bool:
@@ -1435,31 +1503,76 @@ func _physics_process(delta: float) -> void:
 	elif playing and not run_paused:
 		_client_step(delta)
 
+func _expire_connections(deadlines: Dictionary, now: int) -> void:
+	if deadlines.is_empty():
+		return
+	for id in deadlines.keys():
+		if deadlines[id] <= now:
+			deadlines.erase(id)
+			multiplayer.disconnect_peer(id)
+
 ## Every room's tick, then rooms that stayed empty past the grace period close.
 func _server_step(delta: float) -> void:
 	var started_usec := Time.get_ticks_usec()
 	var now := Time.get_ticks_msec()
-	_config_wait -= delta
-	if _config_wait <= 0.0 and not config_path.is_empty():
-		_config_wait = CONFIG_CHECK
-		_reload_config()
-	if maintenance_at > 0 and not maintenance_started and _maintenance_seconds() <= 0:
+	if maintenance_started:
+		return
+	if _maintenance_due():
 		_start_maintenance()
-	for id in admission_deadlines.keys():
-		if admission_deadlines[id] <= now:
-			admission_deadlines.erase(id)
-			multiplayer.disconnect_peer(id)
+		return
+	if now >= next_config_ms and not config_path.is_empty():
+		next_config_ms = now + int(CONFIG_CHECK * 1000)
+		_reload_config()
+	_expire_connections(admission_deadlines, now)
+	_expire_connections(closing_deadlines, now)
 	for room in rooms.values():
-		room.expire_reservations(now)
-		if room.peer_ids.is_empty() and room.reservations.is_empty():
-			_close_room(room)
-		else:
+		if not room.reservations.is_empty():
+			room.expire_reservations(now)
+		if room.peer_ids.is_empty():
+			if room.reservations.is_empty():
+				_close_room(room)
+		elif room.phase == Room.Phase.PLAYING:
 			room.step(delta)
-	longest_step_usec = maxi(longest_step_usec, Time.get_ticks_usec() - started_usec)
+	var cost := Time.get_ticks_usec() - started_usec
+	tick_samples.append(cost)
+	longest_step_usec = maxi(longest_step_usec, cost)
+	if now - report_since >= 60000:
+		_report_stats(now)
 	server_frame += 1
 	if server_frame % 600 == 0:
 		print("TINY_OFFICE_TICK max_ms=%.2f budget_ms=16.67 rooms=%d" % [longest_step_usec / 1000.0, rooms.size()])
 		longest_step_usec = 0
+
+func _report_stats(now: int) -> void:
+	var stats := counters.duplicate()
+	for key in counters:
+		counters[key] = 0
+	stats.window_ms = now - report_since
+	report_since = now
+	stats.connected = multiplayer.get_peers().size()
+	stats.players = peer_rooms.size()
+	stats.rooms = rooms.size()
+	stats.active = 0
+	stats.reserved = 0
+	for room in rooms.values():
+		stats.reserved += room.reservations.size()
+		if not room.peer_ids.is_empty() and room.phase == Room.Phase.PLAYING:
+			stats.active += 1
+	stats.memory_bytes = OS.get_static_memory_usage()
+	stats.ticks = tick_samples.size()
+	stats.over_budget = 0
+	var total := 0
+	for sample in tick_samples:
+		total += sample
+		if sample > 16667:
+			stats.over_budget += 1
+	if not tick_samples.is_empty():
+		tick_samples.sort()
+		stats.avg_us = total / float(tick_samples.size())
+		stats.p95_us = tick_samples[ceili(tick_samples.size() * 0.95) - 1]
+		stats.max_us = tick_samples[-1]
+	tick_samples.clear()
+	print("TINY_OFFICE_STATS ", JSON.stringify(stats))
 
 @rpc("any_peer", "call_remote", "reliable")
 func restore_inputs(id: int, sequence: int, jumps: int) -> void:
