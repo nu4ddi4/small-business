@@ -86,7 +86,7 @@ def scenario(godot, root, role, transport):
             if partner.wait(timeout=100) != 0:
                 raise RuntimeError("Partner failed")
             saved_connection(root, "partner", saved_port, key)
-        if primary.wait(timeout=100) != 0:
+        if primary.wait(timeout=240 if role == "solo" else 100) != 0:
             raise RuntimeError("Primary client failed")
         saved_connection(root, "primary", saved_port, key)
         logs = [path.read_text(encoding="utf-8", errors="replace") for path in root.glob("*.log")]

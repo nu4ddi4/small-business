@@ -8,9 +8,9 @@ const ConnectHistory = preload("res://connect_history.gd")
 const Voice = preload("res://voice.gd")
 const Room = preload("res://room.gd")
 const PUBLIC_SERVER := "wss://tinyoffice.feentn.com/play"
-const PROTOCOL = "tiny-office-7"
+const PROTOCOL = "tiny-office-8"
 const Updates = preload("res://updates.gd")
-const LEGACY_PROTOCOLS := ["tiny-office-6", "tiny-office-5", "tiny-office-4", "tiny-office-3", "tiny-office-2", "tiny-office-1"]
+const LEGACY_PROTOCOLS := ["tiny-office-7", "tiny-office-6", "tiny-office-5", "tiny-office-4", "tiny-office-3", "tiny-office-2", "tiny-office-1"]
 const CLIENT_AUTH := "tiny-office-update-client-1"
 const SERVER_AUTH := "tiny-office-update-server-1"
 const DEFAULT_PORT = 30820
@@ -129,6 +129,9 @@ var latest_state: Array = []
 var seen_respawns := 0
 var history: Array = []
 var seq = 0
+var sync_pending := false
+var ack_age := 0.0
+var last_ack := 0
 var jump_count = 0
 var camera_yaw = -PI / 2.0
 var camera_pitch = -0.12
@@ -632,10 +635,8 @@ func quick_join() -> void:
 	var now := Time.get_ticks_msec()
 	var room = null
 	for candidate in rooms.values():
-		if not candidate.public or candidate.peer_ids.size() != 1:
-			continue
 		candidate.expire_reservations(now)
-		if candidate.full():
+		if not candidate.can_match():
 			continue
 		if room == null or (candidate.phase == Room.Phase.LOBBY and room.phase != Room.Phase.LOBBY):
 			room = candidate
@@ -662,7 +663,7 @@ func _seat_newcomer(sender: int, room, public: bool) -> void:
 	if room == null:
 		room = _open_room()
 		room.public = public
-	_admit(sender, room, room.open_seat(), new_ticket.hex_encode())
+	_admit(sender, room, room.open_seat(), new_ticket.hex_encode(), not public)
 
 ## The tunnel origin shares one address. These budgets persist across transport connections.
 func _take_admission_budget(creating: bool, now: int) -> bool:
@@ -680,7 +681,7 @@ func _take_admission_budget(creating: bool, now: int) -> bool:
 		join_budget -= 1.0
 	return true
 
-func _admit(sender: int, room, seat: int, ticket: String) -> void:
+func _admit(sender: int, room, seat: int, ticket: String, direct := false) -> void:
 	admission_deadlines.erase(sender)
 	code_misses.erase(sender)
 	peer_rooms[sender] = room
@@ -689,7 +690,7 @@ func _admit(sender: int, room, seat: int, ticket: String) -> void:
 		server_notice_down.rpc_id(sender, notice)
 	if maintenance_at > 0:
 		maintenance_down.rpc_id(sender, _maintenance_seconds())
-	room.add_peer(sender, seat, ticket)
+	room.add_peer(sender, seat, ticket, direct)
 	print("TINY_OFFICE_ROOM players=%d rooms=%d" % [room.peer_ids.size(), rooms.size()])
 
 ## Uppercase, without the hyphen or spaces players may type.
@@ -775,10 +776,15 @@ func maintenance_down(seconds: int) -> void:
 
 ## The server held or let go of this lone player's run.
 @rpc("authority", "call_remote", "reliable")
-func pause_down(id: int, on: bool) -> void:
+func pause_down(id: int, on: bool, countdown := 0) -> void:
 	if id != expedition_id or not playing:
 		return
 	run_paused = on
+	if countdown > 0:
+		if suppress_input:
+			suppress_input = false
+			view.show_play()
+		view.notify("동료 합류 · %d초 후 출발" % countdown)
 	view.update_pause_note()
 
 ## Opens or closes the menu during a run. A player alone asks the server to hold the run.
@@ -1217,6 +1223,9 @@ func begin_expedition(id: int, assignment: int, at: Vector3, progress: Dictionar
 	expedition_id = id
 	slot = assignment
 	seq = 0
+	last_ack = 0
+	ack_age = 0.0
+	sync_pending = false
 	_sent_msec.clear()
 	jump_count = 0
 	seen_respawns = 0
@@ -1232,12 +1241,13 @@ func begin_expedition(id: int, assignment: int, at: Vector3, progress: Dictionar
 	Run.apply_layout(office, progress)
 	playing = true
 	view.show_play()
+	view.start_hints()
 	view.update_expedition(progress, at, 0, "", "", first_person)
 	view.reset_camera(at)
 	view.play_sound("start")
 
 @rpc("authority", "call_remote", "reliable")
-func show_result(id: int, seconds: int, retries: int, ready: int, participants: int, own_ready: bool) -> void:
+func show_result(id: int, seconds: int, retries: int, ready: int, participants: int, own_ready: bool, report := {}) -> void:
 	_remember_connection()
 	if not playing and id == expedition_id and view.screen == "result":
 		view.update_replay(ready, participants, own_ready)
@@ -1246,7 +1256,7 @@ func show_result(id: int, seconds: int, retries: int, ready: int, participants: 
 	playing = false
 	run_paused = false
 	_clear_runners()
-	view.show_result(seconds, retries)
+	view.show_result(seconds, retries, report)
 	view.update_replay(ready, participants, own_ready)
 	expedition_finished.emit(seconds, retries)
 
@@ -1347,6 +1357,8 @@ func callout_up(id: int, kind: int) -> void:
 		return
 	var sender := multiplayer.get_remote_sender_id()
 	var seat: int = room.seats.find(sender)
+	if kind == 4 and room.peer_ids.size() == 2:
+		room.run.request_help(seat, room.runners[seat].position)
 	for peer in room.peer_ids:
 		if peer != sender:
 			callout_down.rpc_id(peer, id, seat, kind)
@@ -1448,7 +1460,39 @@ func _server_step(delta: float) -> void:
 		print("TINY_OFFICE_TICK max_ms=%.2f budget_ms=16.67 rooms=%d" % [longest_step_usec / 1000.0, rooms.size()])
 		longest_step_usec = 0
 
+@rpc("any_peer", "call_remote", "reliable")
+func restore_inputs(id: int, sequence: int, jumps: int) -> void:
+	var sender := multiplayer.get_remote_sender_id()
+	if server_mode and peer_rooms.has(sender):
+		peer_rooms[sender].resync(sender, id, sequence, jumps)
+
+@rpc("authority", "call_remote", "reliable")
+func input_restored(id: int, sequence: int, at: Vector3, motion: Vector3, grounded: bool) -> void:
+	if not playing or id != expedition_id or not sync_pending or sequence != seq:
+		return
+	sync_pending = false
+	last_ack = sequence
+	ack_age = 0.0
+	received.clear()
+	_sent_msec.clear()
+	var actor = runners[slot]
+	actor.place_at(at)
+	actor.velocity = motion
+	actor.grounded = grounded
+	actor.jumps = jump_count
+	view.notify("조작이 복구되었습니다.")
+
 func _client_step(delta: float) -> void:
+	ack_age += delta
+	if sync_pending or ack_age >= 1.0:
+		if ack_age >= 1.0:
+			if not sync_pending:
+				view.notify("서버와 조작 상태를 맞추고 있습니다.")
+			sync_pending = true
+			history.clear()
+			ack_age = 0.0
+			restore_inputs.rpc_id(1, expedition_id, seq, jump_count)
+		return
 	if not received.is_empty():
 		_apply_state(delta)
 	seq += 1
@@ -1479,6 +1523,11 @@ func _apply_state(delta: float) -> void:
 	received.clear()
 	var actor = runners[slot]
 	var own: Array = bodies[slot]
+	if own[4] < last_ack:
+		return
+	if own[4] > last_ack:
+		last_ack = own[4]
+		ack_age = 0.0
 	var remote: Array = bodies[1 - slot]
 	var progress: Dictionary = shared[0]
 	var changed_position: bool = own[6] != seen_respawns
@@ -1572,13 +1621,17 @@ func _process(delta: float) -> void:
 	if latest_state.is_empty():
 		return
 	var progress: Dictionary = latest_state[0]
-	var action := Run.action_at(actor.position, progress, latest_state[3])
+	var action := Run.action_at(actor.position, progress, latest_state[3], slot)
 	var prompt: String = Run.PROMPTS.get(action, "")
 	if action == Run.Action.TURN_BOARD and progress.clip == slot:
 		prompt = "E  판자를 돌리고 집게로 고정하기"
+	if action == Run.Action.TRAY and progress.clip == slot:
+		prompt = "E  받침대 내리기 · 집게로 경고 1.5초 연장"
 	var coworker := ""
 	if remote_visible:
 		coworker = "동료 · 선반 도착" if remote_grounded and Run.on_shelf(remote_position) else "동료 · 이동 중"
+		if not progress.help[1 - slot].is_empty():
+			coworker = "동료 · " + progress.help[1 - slot]
 	view.update_expedition(progress, actor.position, latest_state[2], prompt, coworker, first_person)
 
 func _unhandled_input(event: InputEvent) -> void:

@@ -3,7 +3,7 @@
 작아진 직원들이 거대한 사무실 책상 아래에서 선반 위 비상 정지 버튼까지 올라가는 PC용 1~2인 온라인 협동 퍼즐 프로토타입입니다. 가구를 움직여 길을 열고, 조용한 판자 길과 청소기가 따라오는 금속 받침대 길 중 하나를 고릅니다. 전용 서버에 참가자와 같은 빌드의 클라이언트로 접속합니다.
 
 - **Windows amd64** — `TinyOffice-Windows.zip`을 압축 해제하고 `install-windows.cmd`로 설치하거나 `TinyOffice.exe`를 실행합니다.
-- **Debian 12 · Ubuntu 24.04 amd64** — `tiny-office_0.3.4_amd64.deb`를 APT로 설치합니다. `install-linux.sh`를 같은 폴더에 두고 실행해도 됩니다.
+- **Debian 12 · Ubuntu 24.04 amd64** — `tiny-office_0.3.7_amd64.deb`를 APT로 설치합니다. `install-linux.sh`를 같은 폴더에 두고 실행해도 됩니다.
 - **전용 서버** — Linux amd64의 `TinyOffice-Linux-Server.tar.gz`를 사용합니다. 기본 게임 포트는 UDP 30820입니다.
 
 [설치, 서버 설정 및 플레이 방법](prototype/tiny-office/README.md) · [탐험 규칙 및 플레이테스트 기준](prototype/tiny-office/GAMEPLAY_PLAN.md)
