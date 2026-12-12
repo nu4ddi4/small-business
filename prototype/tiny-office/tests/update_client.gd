@@ -19,10 +19,10 @@ func run() -> void:
 	if role.begins_with("legacy-"):
 		game.multiplayer.auth_callback = _legacy_auth
 	match role:
-		"legacy-7", "current":
+		"legacy-current", "current":
 			if not await _until(func(): return game.view.screen == "lobby", "join lobby"):
 				return
-		"legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6":
+		"legacy-1", "legacy-2", "legacy-3", "legacy-4", "legacy-5", "legacy-6", "legacy-7":
 			if not await _until(func(): return game.view.screen == "connect", "legacy mismatch reply"):
 				return
 		"bad-key":
@@ -74,7 +74,7 @@ func run() -> void:
 	quit()
 
 func _legacy_auth(id: int, data: PackedByteArray) -> void:
-	var protocol := "tiny-office-" + role.trim_prefix("legacy-")
+	var protocol: String = game.PROTOCOL if role == "legacy-current" else "tiny-office-" + role.trim_prefix("legacy-")
 	if data.size() == 32:
 		var proof := Crypto.new().hmac_digest(HashingContext.HASH_SHA256, key.to_ascii_buffer(), protocol.to_ascii_buffer() + data)
 		game.multiplayer.send_auth(id, proof)

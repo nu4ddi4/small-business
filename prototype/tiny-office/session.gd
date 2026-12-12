@@ -387,8 +387,9 @@ func _keep_unreliable(id: int, enet: ENetMultiplayerPeer = null) -> void:
 	if link != null:
 		link.throttle_configure(250, 32, 0)
 		link.ping_interval(100)
-		# A dead link is noticed in at most 10 s instead of ENet's 30, so a rejoin finds its seat free.
-		link.set_timeout(32, 5000, 10000)
+		# Keep the peer through an 8 s outage plus retransmission time. A dead link
+		# must still release its seat well within the 45 s rejoin window.
+		link.set_timeout(32, 16000, 20000)
 
 func _boot_error(message: String) -> void:
 	printerr("TINY_OFFICE_SERVER: " + message)
