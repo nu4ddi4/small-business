@@ -46,6 +46,7 @@ const PAPER := Color("#f4eedf")
 var drawer: StaticBody3D
 var drawer_handle: MeshInstance3D
 var tray_warning: MeshInstance3D
+var assists: Array[StaticBody3D] = []
 var bridge: StaticBody3D
 var ramp: StaticBody3D
 var board: MeshInstance3D
@@ -85,6 +86,11 @@ func build(graphics: bool) -> void:
 		_platform(1.46, 0.72, LOUD_Z, 0.24, 0.34, METAL, graphics),
 		_platform(1.665, 0.82, LOUD_Z, 0.24, 0.34, METAL, graphics),
 	]
+	for lane in [QUIET_Z, LOUD_Z]:
+		var step := _platform(1.736, 0.845 if lane == LOUD_Z else 0.815, lane, 0.108, 0.29, GREEN, graphics)
+		step.visible = false
+		step.collision_layer = 0
+		assists.append(step)
 	var shelf := _platform(2.105, 0.87, 0.0, 0.63, 1.20, WOOD, graphics)
 
 	_build_solids()
@@ -155,10 +161,13 @@ func apply_layout(drawer_open: bool, board_turned: bool, board_fixed: bool, tray
 	tray_warning.visible = tray_armed
 	clip.visible = clip_available
 	cleaner.visible = chasing
+	cleaner.position = Vector3(chase_x, cleaner_floor(chase_x) + 0.07, LOUD_Z)
+
+static func cleaner_floor(chase_x: float) -> float:
 	var height := tray_height(chase_x)
 	if chase_x >= 1.36:
 		height = 0.72 if chase_x < 1.56 else 0.82
-	cleaner.position = Vector3(chase_x, height + 0.07, LOUD_Z)
+	return height
 
 static func tray_height(x: float) -> float:
 	return 0.43 + TRAY_RISE * clampf((x - TRAY_START) / (TRAY_END - TRAY_START), 0.0, 1.0)

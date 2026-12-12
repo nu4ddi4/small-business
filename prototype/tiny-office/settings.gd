@@ -38,6 +38,10 @@ var hold_wheels := true
 ## Graphics quality: 0 low, 1 medium, 2 high. Until the player picks one, it follows the GPU.
 var quality := default_quality()
 var best_seconds := 0
+var best_by_size := [0, 0, 0]
+var detailed_hints := false
+var completed: Array[String] = []
+const GOALS := ["무사고 탐험", "조용한 퇴근", "아슬아슬한 탈출", "환상의 호흡", "기록 단축"]
 ## Voice chat: 0 off, 1 push-to-talk (T), 2 automatic voice detection.
 var voice_mode := 0
 ## Headphones need no echo cancellation; with speakers the coworker's voice is removed from the mic.
@@ -139,6 +143,13 @@ func load_saved() -> void:
 	render_scale = clampf(float(file.get_value("video", "render_scale", render_scale)), 0.5, 1.0)
 	hold_talk = bool(file.get_value("controls", "hold_talk", hold_talk))
 	hold_wheels = bool(file.get_value("controls", "hold_wheels", hold_wheels))
+	detailed_hints = bool(file.get_value("controls", "detailed_hints", false))
+	for size in [1, 2]:
+		best_by_size[size] = maxi(0, int(file.get_value("records", "best_%d" % size, 0)))
+	completed.clear()
+	for goal in GOALS:
+		if file.get_value("goals", goal.replace(" ", "_"), false):
+			completed.append(goal)
 	best_seconds = maxi(0, int(file.get_value("records", "best_seconds", 0)))
 	voice_mode = clampi(int(file.get_value("voice", "mode", voice_mode)), 0, 2)
 	voice_headphones = bool(file.get_value("voice", "headphones", voice_headphones))
@@ -193,6 +204,11 @@ func save() -> void:
 	file.set_value("controls", "hold_talk", hold_talk)
 	file.set_value("controls", "hold_wheels", hold_wheels)
 	file.set_value("records", "best_seconds", best_seconds)
+	file.set_value("controls", "detailed_hints", detailed_hints)
+	for size in [1, 2]:
+		file.set_value("records", "best_%d" % size, best_by_size[size])
+	for goal in completed:
+		file.set_value("goals", goal.replace(" ", "_"), true)
 	file.set_value("voice", "mode", voice_mode)
 	file.set_value("voice", "headphones", voice_headphones)
 	file.set_value("voice", "auto_sensitivity", voice_auto)
@@ -247,12 +263,26 @@ func apply_system() -> void:
 	if (mode == DisplayServer.WINDOW_MODE_FULLSCREEN or mode == DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN) != fullscreen:
 		DisplayServer.window_set_mode(wanted)
 
-## Records a finished run; returns true when it beats the saved best time.
-func record(seconds: int) -> bool:
-	if seconds <= 0:
-		return false
-	var beaten := best_seconds == 0 or seconds < best_seconds
-	if beaten:
-		best_seconds = seconds
-		save()
-	return beaten
+func record(seconds: int, retries: int, report: Dictionary) -> Array[String]:
+	var earned: Array[String] = []
+	if not report.participated:
+		return earned
+	if retries == 0 and report.falls == [0, 0]:
+		earned.append(GOALS[0])
+	if not report.chase:
+		earned.append(GOALS[1])
+	if "금속" in report.routes and retries == 0:
+		earned.append(GOALS[2])
+	if report.cooperation.size() >= 2:
+		earned.append(GOALS[3])
+	var size: int = report.players
+	var previous: int = best_by_size[size]
+	if report.eligible and seconds > 0 and (previous == 0 or seconds < previous):
+		best_by_size[size] = seconds
+		if previous > 0:
+			earned.append(GOALS[4])
+	for goal in earned:
+		if goal not in completed:
+			completed.append(goal)
+	save()
+	return earned

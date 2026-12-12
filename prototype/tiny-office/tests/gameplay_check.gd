@@ -27,6 +27,7 @@ func _tick(runner, axis: Vector2, jump: bool, delta := 1.0 / 60.0) -> void:
 
 func _run() -> void:
 	_puzzle_rules()
+	_cooperation()
 	await _coyote_and_buffer()
 	_seats()
 	_room_admission()
@@ -69,7 +70,9 @@ func _puzzle_rules() -> void:
 	_check(run.progress.chase == Run.Chase.PURSUING, "pursuit starts after the warning")
 	# With a second worker still jumping on the noisy path, retreating alone cannot cancel pursuit.
 	active[1] = true
-	bodies[1] = Vector3(1.0, 0.68, Office.LOUD_Z)
+	bodies[1] = Vector3(1.0, Office.tray_height(1.0), Office.LOUD_Z)
+	run.tick(0.001, bodies, active, [true, true])
+	bodies[1].y = 0.68
 	bodies[0] = Vector3(Office.CHASE_START + 0.24, 0.44, Office.QUIET_Z)
 	_check(not run.tick(0.24 / Run.CLEANER_SPEED, bodies, active, [true, false]), "the cleaner does not catch players on the quiet route")
 	_check(run.progress.chase == Run.Chase.PURSUING, "teammate jumping on the metal path keeps pursuit active")
@@ -78,7 +81,7 @@ func _puzzle_rules() -> void:
 	bodies[0] = Vector3(0.39, Office.tray_height(0.39), Office.LOUD_Z)
 	_check(run.tick(0.016, bodies, active, [true, true]), "the cleaner catches a player in the noisy lane")
 	_check(run.progress.retries == 1 and run.progress.drawer and run.progress.checkpoint, "capture retains the drawer and checkpoint")
-	_check(not run.progress.fixed and not run.progress.tray and run.progress.clip == Run.CLIP_AVAILABLE, "both routes and the clip are available again")
+	_check(run.progress.fixed and not run.progress.tray and run.progress.clip == Run.CLIP_USED, "capture keeps the secured board and its clip")
 
 	active[1] = false
 	bodies[0] = Office.STOP_BUTTON
@@ -90,6 +93,55 @@ func _puzzle_rules() -> void:
 	_check(Run.all_on_shelf(bodies, active, [true, true]), "both players standing on the shelf can finish")
 	_check(not Run.all_on_shelf(bodies, active, [true, false]), "jumping over the shelf edge does not count as standing there")
 	_check(run.interact(0, Office.STOP_BUTTON, true) == Run.Action.STOP, "button completes the expedition")
+
+func _cooperation() -> void:
+	var room := Room.new()
+	room.public = true
+	room.peer_ids.append(1)
+	_check(room.can_match(), "public lobby is available")
+	room.away[1] = true
+	_check(not room.can_match(), "away host does not receive quick joins")
+	room.away.clear()
+	room.phase = Room.Phase.PLAYING
+	room.run = Run.new()
+	room.paused = true
+	_check(not room.can_match(), "paused room cannot be matched")
+	room.paused = false
+	room.run.progress.chase = Run.Chase.WARNING
+	_check(not room.can_match(), "active chase cannot be matched")
+	room.phase = Room.Phase.RESULT
+	_check(not room.can_match(), "results are excluded from quick join")
+	room.free()
+	var run := Run.new()
+	run.set_team(true)
+	run.interact(0, Vector3(-0.70, 0.22, 0), false)
+	_check(not run.progress.drawer, "duo pull allows the teammate to help")
+	run.interact(1, Vector3(-0.82, 0.22, 0), false)
+	_check(run.progress.drawer and "서랍" in run.cooperation, "second worker unlocks the drawer immediately")
+	run.progress.checkpoint = true
+	run.interact(0, Office.CLIP, false)
+	run.interact(0, Office.TRAY_HANDLE, false)
+	var bodies := [Vector3(0.55, Office.tray_height(0.55), Office.LOUD_Z), Office.TRAY_HANDLE]
+	var active := [true, true]
+	var grounded := [true, true]
+	run.tick(0.01, bodies, active, grounded)
+	_check(is_equal_approx(run.warning_left, Run.WARNING_SECONDS + 1.5), "clip extends the warning")
+	run.request_help(0, bodies[0])
+	_check(not run.progress.help[0].is_empty(), "runner requests brake")
+	run.interact(1, Office.TRAY_HANDLE, false)
+	run.tick(1.5, bodies, active, grounded)
+	_check(run.progress.help[0].is_empty() and run.warning_left > Run.WARNING_SECONDS, "brake holds countdown and clears request")
+	_check(run.interact(1, Office.TRAY_HANDLE, false) == Run.Action.NONE, "only one brake per crossing")
+	run.tick(3.0, bodies, active, grounded)
+	run.progress.cleaner_x = 0.54
+	bodies[0].y += 0.16
+	_check(not run.tick(0.01, bodies, active, [false, true]), "jump clears cleaner")
+	bodies[0].y -= 0.16
+	bodies[1] = Office.STOP_BUTTON
+	_check(run.tick(0.01, bodies, active, grounded) and run.caught == [0], "shelf worker keeps position")
+	_check(run.progress.clip == Run.CLIP_AVAILABLE, "metal clip returns after reset")
+	run.interact(1, Vector3(1.92, 0.87, 0), false)
+	_check(run.progress.assist, "shelf worker can deploy steps")
 
 func _platform(world: Node3D) -> void:
 	var body = StaticBody3D.new()

@@ -140,6 +140,17 @@ func _solo() -> void:
 	if game.latest_state[2] - held > 1:
 		_fail("The clock ran while the run was held: %d -> %d" % [held, game.latest_state[2]])
 		return
+	# Simulate dropped input batches without closing the transport. The 1 s gap fits
+	# the normal input window, larger gaps must recover via the reliable RPC.
+	for seconds in [1, 3, 5, 8]:
+		game.seq += seconds * Engine.physics_ticks_per_second
+		game.history.clear()
+		var skipped: int = game.seq
+		if not await _until(func(): return game.last_ack > skipped and not game.sync_pending, "input recovery after %ds" % seconds):
+			return
+		if game.expedition_id != generation or not game.playing:
+			_fail("Input recovery restarted the expedition")
+			return
 	_pass("solo room stays apart, the same run resumes and the menu holds it")
 
 func _guest() -> void:

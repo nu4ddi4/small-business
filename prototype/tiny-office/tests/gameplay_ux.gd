@@ -38,7 +38,11 @@ func _test() -> void:
 	var view = game.view
 	_check(view.screen == "play" and view.hud.visible, "game HUD appears on start")
 	_check(view.objective.text.contains("비상 정지 버튼"), "HUD names the visible goal")
-	_check(view.current_help.text.contains("서랍"), "initial help points to the drawer")
+	_check(view.current_help.text == "책상 위로 올라가세요.", "initial hint gives only the goal")
+	for seconds in [15, 30, 45]:
+		view.hint_age = seconds
+		view.update_expedition(run.progress, Office.START, seconds, "", "", false)
+		_check(view.current_help.text.contains({15: "가구", 30: "손잡이", 45: "책 더미"}[seconds]), "progressive drawer hint at %d" % seconds)
 	_check(view.audio.counts.get("start") == 1, "expedition has a start cue")
 
 	var frame := [run.progress.duplicate(), [true, true], 4, false]
@@ -131,7 +135,13 @@ func _test() -> void:
 	view.settings.render_scale = 1.0
 	view.apply_quality()
 
-	game.show_result(1, 12, 1, 0, 2, false)
+	var report := run.summary(2, true, true)
+	game.show_result(1, 12, 1, 0, 2, false, report)
+	_check(view.settings.best_by_size == [0, 0, 12], "duo time is saved separately")
+	view.settings.record(8, 0, run.summary(1, false, true))
+	_check(view.settings.best_by_size[1] == 0, "changing seats disqualifies the time")
+	view.settings.record(10, 0, run.summary(1, true, true))
+	_check("기록 단축" in view.settings.record(9, 0, run.summary(1, true, true)), "improvement earns the record challenge")
 	_check(view.screen == "result" and not view.hud.visible, "completion opens the result screen")
 	_check(view.audio.counts.get("finish") == 1, "result plays a cue")
 	_check(view.form.get_children().any(func(child): return child is Label and child.text.contains("00:12")), "result shows elapsed time")

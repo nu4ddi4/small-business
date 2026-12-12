@@ -66,7 +66,9 @@ func _test() -> void:
 
 	if not await _ready_for_replay(2):
 		return
-	if _progress() != Run.new().progress or game.slot != int(role == "partner"):
+	var fresh := Run.new()
+	fresh.set_team(role != "solo")
+	if _progress() != fresh.progress or game.slot != int(role == "partner"):
 		_fail("Replay did not reset the course and keep seats")
 		return
 	if not await _climb_to_desk():
@@ -78,6 +80,21 @@ func _test() -> void:
 	if results[2] != [0, true]:
 		_fail("Clean run registered a capture")
 		return
+	if role == "solo":
+		# Run 2 was the first replay. Finish another nine in the same room.
+		for generation in range(3, 12):
+			if not await _ready_for_replay(generation):
+				return
+			if _progress() != Run.new().progress:
+				_fail("Stale puzzle state in replay %d" % generation)
+				return
+			if not await _climb_to_desk() or not await _quiet(false):
+				return
+			if not await _until(func(): return results.has(generation), "repeated solo completion"):
+				return
+			if results[generation] != [0, true]:
+				_fail("Stale result in replay %d" % generation)
+				return
 	if role != "solo" and not await _swapped_roles_and_departure():
 		return
 	print("EXPEDITION_TEST passed both routes " + role)
@@ -348,6 +365,8 @@ func _at_checkpoint() -> bool:
 	return snapshot[0][game.slot][0].distance_to(Office.CHECKPOINT) < 0.13
 
 func _client_tick() -> void:
+	if game.run_paused:
+		return
 	if not game.playing:
 		return
 	if snapshot_expedition != game.expedition_id:

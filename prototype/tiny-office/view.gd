@@ -878,19 +878,34 @@ func _voice_question(participants: int) -> void:
 	var off = _link(box, "마이크 끈 채로 계속", answer.bind(0, false), UiKit.RED_INK)
 	off.name = "VoiceOff"
 
-func show_result(seconds: int, retries: int) -> void:
+func show_result(seconds: int, retries: int, report := {}) -> void:
 	screen = "result"
 	_show_previews("result", 2)
 	_clear_form()
 	hud.hide()
-	var best: bool = settings.record(seconds)
+	completed_run = completed_run or report.get("participated", false)
 	_title(form, "비상 정지 완료")
-	_label(form, "업무 보고서", 22, MUTED)
+	if not report.is_empty():
+		var previous: int = settings.best_by_size[report.players]
+		var earned: Array = settings.record(seconds, retries, report)
+		var record_line := "인원 변경 · 일반 완주"
+		if not report.participated:
+			record_line = "이전 탐험 결과"
+		elif report.eligible:
+			record_line = "%d인 · 첫 기록" % report.players if previous == 0 else "%d인 · 이전 최고 %s" % [report.players, _time(previous)]
+		_label(form, record_line, 21, MUTED)
+		var falls := "1P %d회 · 2P %d회" % report.falls
+		if report.eligible and report.players == 1:
+			falls = "%d회" % (report.falls[0] + report.falls[1])
+		var paths := " / ".join(report.routes)
+		_label(form, "추락 %s · %s 길 · 협동 %d종" % [falls, paths, report.cooperation.size()], 19, MUTED)
+		if not earned.is_empty():
+			_label(form, "달성  " + " · ".join(earned), 18, UiKit.RED_INK).autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		for goal in Settings.GOALS:
+			if goal not in settings.completed and (goal != "환상의 호흡" or report.players == 2):
+				_label(form, "다음 도전  " + goal, 19, MUTED)
+				break
 	_label(form, "탐험 시간 %s · 청소기에 붙잡힌 횟수 %d" % [_time(seconds), retries], 28, UiKit.PEN)
-	if best:
-		_label(form, "새 최고 기록!", 30, UiKit.RED_INK, "Display")
-	elif settings.best_seconds > 0:
-		_label(form, "최고 기록 %s" % _time(settings.best_seconds), 24, MUTED)
 	play_sound("finish")
 	replay_status = _label(form, "", 24, MUTED)
 	replay_button = _button(form, "다시 탐험하기", func(): session.request_expedition.rpc_id(1, session.expedition_id))
@@ -1066,6 +1081,13 @@ func _general_settings() -> void:
 	wheels.toggled.connect(func(on: bool) -> void:
 		settings.hold_wheels = not on
 		play_sound("check")
+	)
+	var hints = UiKit.PenCheck.new()
+	hints.text = "항상 상세 힌트 표시"
+	hints.button_pressed = settings.detailed_hints
+	form.add_child(hints)
+	hints.toggled.connect(func(on: bool) -> void:
+		settings.detailed_hints = on
 	)
 	var folders = HBoxContainer.new()
 	folders.name = "Folders"
@@ -1576,7 +1598,30 @@ func play_sound(cue: String) -> void:
 	if audio != null:
 		audio.play(cue)
 
+var hint_age := 0.0
+var hint_stage := ""
+var hint_progress: Array = []
+var completed_run := false
+
+func start_hints() -> void:
+	hint_age = 0.0
+	hint_stage = ""
+	hint_progress.clear()
+
+func _stage_hint(stage: String, lines: Array) -> String:
+	if stage != hint_stage:
+		hint_stage = stage
+		hint_age = 0.0
+	var level := mini(3, int(hint_age / 15.0))
+	if settings.detailed_hints:
+		level = 3
+	elif completed_run:
+		level = 0
+	return lines[level]
+
 func tick(delta: float) -> void:
+	if screen == "play" and not session.run_paused and not session.sync_pending:
+		hint_age += delta
 	_menu_time += delta
 	_shake = maxf(0.0, _shake - delta * 1.8)
 	_marker_time += delta
@@ -2255,7 +2300,7 @@ func _prompt_target(prompt: String) -> Vector3:
 		return Run.Office.BOARD_NOTCH
 	if prompt.contains("판자"):
 		return Run.Office.BOARD_HANDLE
-	if prompt.contains("받침대"):
+	if prompt.contains("받침대") or prompt.contains("청소기"):
 		return Run.Office.TRAY_HANDLE
 	if prompt.contains("버튼"):
 		return Run.Office.STOP_BUTTON
@@ -2308,6 +2353,10 @@ func _time(seconds: int) -> String:
 	return "%02d:%02d" % [floori(seconds / 60.0), seconds % 60]
 
 func update_expedition(progress: Dictionary, at: Vector3, seconds: int, prompt: String, coworker: String, first_person: bool) -> void:
+	var milestones := [progress.drawer, progress.checkpoint, progress.turned, progress.fixed, progress.tray, progress.clip, progress.assist, progress.braked, progress.retries]
+	if hint_progress != milestones:
+		hint_progress = milestones
+		hint_age = 0.0
 	punch_clock.set_time(_time(seconds))
 	objective.text = "선반 위 비상 정지 버튼에 도착"
 	var below_desk := at.x < Run.Office.DESK_START or at.y < Run.Office.DESK_TOP - 0.012
@@ -2361,8 +2410,13 @@ func update_expedition(progress: Dictionary, at: Vector3, seconds: int, prompt: 
 		current_help.text = "클릭하면 시점 조작을 다시 켭니다."
 	elif not prompt.is_empty():
 		current_help.text = prompt
+	elif progress.puller >= 0 and below_desk:
+		current_help.text = "서랍을 당기는 중 · 동료가 책 더미에서 잠금을 풀 수 있습니다."
 	elif below_desk or not progress.checkpoint:
-		current_help.text = "열린 서랍을 밟고 책상 위로 올라가세요." if progress.drawer else "책 더미를 밟고 올라가 서랍 손잡이에 다가가세요."
+		if progress.drawer:
+			current_help.text = _stage_hint("climb", ["열린 서랍을 딛고 책상에 올라가세요.", "서랍 위에서 다음 발판을 찾으세요.", "책상 가장자리까지 점프하세요.", "서랍 끝에서 앞으로 점프해 책상 위에 착지하세요."])
+		else:
+			current_help.text = _stage_hint("drawer", ["책상 위로 올라가세요.", "움직일 수 있는 가구를 찾아보세요.", "서랍 손잡이를 살펴보세요.", "책 더미에서 손잡이에 다가가 %s 키를 누르세요." % settings.key_name(&"interact")])
 	elif on_shelf:
 		current_help.text = "선반 위 비상 정지 버튼에 다가가세요."
 	elif on_quiet_path:
@@ -2373,9 +2427,9 @@ func update_expedition(progress: Dictionary, at: Vector3, seconds: int, prompt: 
 		else:
 			current_help.text = "받침대를 건너 발판을 딛고 선반으로 올라가세요."
 	elif progress.turned and not progress.fixed:
-		current_help.text = "초록 판자 끝의 홈에서 길을 고정하세요."
+		current_help.text = _stage_hint("notch", ["판자를 고정하세요.", "판자 끝을 살펴보세요.", "초록 판자 끝의 홈을 찾으세요.", "홈에 다가가 %s 키로 고정하세요." % settings.key_name(&"interact")])
 	elif not progress.fixed and not progress.tray:
-		current_help.text = "책상 위에서 초록 판자와 금속 받침대를 살펴보세요."
+		current_help.text = _stage_hint("route" if progress.clip < 0 else "clip", ["선반으로 갈 길을 여세요.", "두 길 중 하나를 골라 보세요.", "초록 손잡이나 금속 받침대를 살펴보세요.", "손잡이를 돌려 홈에 고정하거나 금속 받침대를 내리세요."])
 	else:
 		current_help.text = "열린 길을 따라 선반으로 올라가세요."
 	# A prompt goes to the keycap under the crosshair; the strip keeps the general hint.
@@ -2388,9 +2442,9 @@ func update_expedition(progress: Dictionary, at: Vector3, seconds: int, prompt: 
 	guidance.visible = not acting
 	_prompt_at = _prompt_target(prompt) if acting else Vector3.ZERO
 	_goal_at = Vector3.ZERO
-	if not progress.drawer:
+	if not progress.drawer and (settings.detailed_hints or (not completed_run and hint_age >= 30.0)):
 		_goal_at = Run.Office.DRAWER_HANDLE
-	elif not progress.checkpoint:
+	elif progress.drawer and not progress.checkpoint:
 		_goal_at = Run.Office.CHECKPOINT
 	elif path_open and not on_shelf:
 		_goal_at = Run.Office.STOP_BUTTON
