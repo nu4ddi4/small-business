@@ -34,8 +34,18 @@ var input_age := [0.0, 0.0]
 var longest_step_usec := 0
 ## A player alone in a run may pause it from the menu: the clock, the chase and every body stop.
 var paused := false
-## Peers who are away from the keyboard, told to the coworker.
+var resume_left := 0.0
+var record_eligible := true
+var starting_players := 0
+var finishers: Array[int] = []
+var resync_times := {}
+
 var away: Dictionary = {}
+
+func can_match() -> bool:
+	if not public or peer_ids.size() != 1 or full() or paused or not away.is_empty():
+		return false
+	return phase == Phase.LOBBY or (phase == Phase.PLAYING and run.progress.chase in [Run.Chase.DORMANT, Run.Chase.ARMED])
 
 func _init() -> void:
 	# A world of its own keeps this room's bodies, rays and floors apart from every other room.
@@ -66,16 +76,21 @@ func expire_reservations(now: int) -> void:
 		if reservations[ticket].expires <= now:
 			reservations.erase(ticket)
 
-func add_peer(id: int, seat: int, ticket: String) -> void:
+func add_peer(id: int, seat: int, ticket: String, direct := false) -> void:
 	reservations.erase(ticket)
 	peer_ids.append(id)
 	peer_tickets[id] = ticket
 	seats[seat] = id
 	_send_hosts()
-	# Someone came in: a run held for a lone player goes on, and the newcomer hears who is away.
-	if paused:
+	if phase == Phase.PLAYING:
+		record_eligible = false
 		paused = false
-		_send_paused()
+		resume_left = 3.0 if direct else 0.0
+		run.set_team(peer_ids.size() == 2)
+		if direct:
+			for i in seats.size():
+				incoming[i].clear()
+				runners[i].direction = Vector2.ZERO
 	for other in away:
 		if other != id:
 			session.away_down.rpc_id(id, true)
@@ -86,12 +101,18 @@ func add_peer(id: int, seat: int, ticket: String) -> void:
 		runners[seat].respawns = 0
 		_return_to_checkpoint(seat)
 		send_status_to(id)
+		_send_paused()
 	else:
 		for peer in peer_ids:
 			send_status_to(peer)
 
 func remove_peer(id: int, reserve_until: int) -> void:
 	peer_ids.erase(id)
+	resync_times.erase(id)
+	resume_left = 0.0
+	if phase == Phase.PLAYING:
+		record_eligible = false
+		_send_paused()
 	replay_ready.erase(id)
 	paused = false
 	if away.has(id):
@@ -106,7 +127,9 @@ func remove_peer(id: int, reserve_until: int) -> void:
 		if reserve_until > 0 and not ticket.is_empty():
 			reservations[ticket] = {"seat": seat, "expires": reserve_until}
 		if run != null:
-			run.release_clip(seat)
+			run.leave_path(seat)
+			run.set_team(false)
+			Run.apply_layout(office, run.progress)
 	if not peer_ids.is_empty():
 		_send_hosts()
 		# Whoever is left may already be ready: then the run starts for them.
@@ -125,7 +148,7 @@ func _send_paused() -> void:
 	if phase != Phase.PLAYING:
 		return
 	for peer in peer_ids:
-		session.pause_down.rpc_id(peer, expedition_id, paused)
+		session.pause_down.rpc_id(peer, expedition_id, paused or resume_left > 0.0, ceili(resume_left))
 
 func set_away(sender: int, on: bool) -> void:
 	if away.has(sender) == on:
@@ -153,7 +176,7 @@ func send_status_to(id: int) -> void:
 			session.begin_expedition.rpc_id(id, expedition_id, seat, runners[seat].position, run.progress)
 		Phase.RESULT:
 			session.show_result.rpc_id(id, expedition_id, int(elapsed), run.progress.retries,
-				replay_ready.size(), peer_ids.size(), id in replay_ready)
+				replay_ready.size(), peer_ids.size(), id in replay_ready, run.summary(starting_players, record_eligible, id in finishers))
 
 func request_expedition(sender: int, generation: int) -> void:
 	if generation != expedition_id or phase == Phase.PLAYING:
@@ -181,6 +204,10 @@ func _start_expedition() -> void:
 	expedition_id += 1
 	replay_ready.clear()
 	elapsed = 0.0
+	starting_players = peer_ids.size()
+	record_eligible = true
+	resume_left = 0.0
+	resync_times.clear()
 	server_frame = 0
 	longest_step_usec = 0
 	paused = false
@@ -189,6 +216,7 @@ func _start_expedition() -> void:
 	incoming = [{}, {}]
 	input_age = [0.0, 0.0]
 	run = Run.new()
+	run.set_team(starting_players == 2)
 	_spawn_runners()
 	Run.apply_layout(office, run.progress)
 	for peer in peer_ids:
@@ -237,7 +265,7 @@ func playing_seat(sender: int, generation: int) -> int:
 
 func interact(sender: int, generation: int) -> void:
 	var seat := playing_seat(sender, generation)
-	if seat < 0:
+	if seat < 0 or paused or resume_left > 0.0:
 		return
 	var positions := runner_positions()
 	var action: int = run.interact(seat, positions[seat], team_on_shelf(positions, active_seats()))
@@ -246,9 +274,25 @@ func interact(sender: int, generation: int) -> void:
 	elif action != Run.Action.NONE and action != Run.Action.WAIT_TEAM:
 		Run.apply_layout(office, run.progress)
 
+func resync(sender: int, generation: int, sequence: int, jumps: int) -> void:
+	var seat := playing_seat(sender, generation)
+	if seat < 0 or sequence < runners[seat].step_id or sequence > 2147483647 or jumps < 0 or jumps > sequence:
+		return
+	var now := Time.get_ticks_msec()
+	if now - int(resync_times.get(sender, -1000)) < 500:
+		return
+	resync_times[sender] = now
+	var actor = runners[seat]
+	incoming[seat].clear()
+	actor.step_id = sequence
+	actor.jumps = jumps
+	actor.jump_buffer = 0.0
+	actor.direction = Vector2.ZERO
+	session.input_restored.rpc_id(sender, generation, sequence, actor.position, actor.velocity, actor.grounded)
+
 func inputs(sender: int, generation: int, commands: Array, max_buffer: int) -> void:
 	var who := playing_seat(sender, generation)
-	if who < 0 or commands.size() > 4:
+	if paused or resume_left > 0.0 or who < 0 or commands.size() > 4:
 		return
 	var ack: int = runners[who].step_id
 	for command in commands:
@@ -284,6 +328,12 @@ func _return_to_checkpoint(seat: int) -> void:
 func step(delta: float) -> void:
 	if phase != Phase.PLAYING or peer_ids.is_empty() or paused:
 		return
+	if resume_left > 0.0:
+		var previous := ceili(resume_left)
+		resume_left = maxf(0.0, resume_left - delta)
+		if ceili(resume_left) != previous:
+			_send_paused()
+		return
 	var started_usec = Time.get_ticks_usec()
 	elapsed += delta
 	for i in range(seats.size()):
@@ -309,17 +359,18 @@ func step(delta: float) -> void:
 				actor.direction = Vector2.ZERO
 		actor.move_input(actor.direction, jump_now, delta)
 		if actor.position.y < Run.DROP_HEIGHT:
-			run.release_clip(i)
+			run.falls[i] += 1
+			run.leave_path(i)
 			_return_to_checkpoint(i)
 			actor.respawns += 1
 	var active := active_seats()
+	var previous_drawer: bool = run.progress.drawer
 	var previous_chase: int = run.progress.chase
 	if run.tick(delta, runner_positions(), active, grounded_seats()):
-		for i in range(seats.size()):
-			if active[i]:
-				_return_to_checkpoint(i)
-				runners[i].respawns += 1
-	if previous_chase != run.progress.chase:
+		for i in run.caught:
+			_return_to_checkpoint(i)
+			runners[i].respawns += 1
+	if previous_drawer != run.progress.drawer or previous_chase != run.progress.chase:
 		Run.apply_layout(office, run.progress)
 	server_frame += 1
 	if server_frame % 3 == 0:
@@ -334,6 +385,7 @@ func step(delta: float) -> void:
 
 func _finish_expedition() -> void:
 	phase = Phase.RESULT
+	finishers = peer_ids.duplicate()
 	paused = false
 	print("TINY_OFFICE_EXPEDITION seconds=%d retries=%d" % [int(elapsed), run.progress.retries])
 	for peer in peer_ids:
